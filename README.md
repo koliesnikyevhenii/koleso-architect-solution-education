@@ -6,6 +6,9 @@
 
 ![Часы](https://img.shields.io/badge/основная_программа-≈1_420_ч-black) ![Темп](https://img.shields.io/badge/темп-10–12_ч%2Fнед-black) ![Курсы](https://img.shields.io/badge/курсов-25+-black) ![Формат](https://img.shields.io/badge/формат-Obsidian_Markdown-7c3aed) ![Язык](https://img.shields.io/badge/язык-русский-black) ![License](https://img.shields.io/badge/license-MIT-green)
 
+
+> [!IMPORTANT]
+> **Курс сделан для Obsidian.** Открой папку репозитория как vault в [Obsidian](https://obsidian.md) — так работают ссылки между уроками `[[…]]`, цветные блоки-подсказки, сворачиваемые ответы в «Самопроверке» и живой прогресс. На GitHub всё читается, но часть разметки видна как текст: например, `> [!info]`, `> [!warning]` или `> [!question]-` в начале цитат — это и есть те блоки-подсказки.
 ---
 
 ## 🎯 Для кого
@@ -47,7 +50,7 @@
    ```bash
    git clone https://github.com/<твой-ник>/koleso-architect-solution-education.git
    ```
-2. Установи **[Obsidian](https://obsidian.md)** (бесплатно) и открой папку репозитория как vault: *Open folder as vault*. Wikilinks, callouts и mermaid-схемы заработают сразу. Без Obsidian тоже можно, GitHub показывает Markdown нормально, но ссылки между заметками там не кликаются.
+2. Установи **[Obsidian](https://obsidian.md)** (бесплатно) и открой папку репозитория как vault: *Open folder as vault*. Wikilinks, callouts и mermaid-схемы заработают сразу. Без Obsidian тоже можно, но на GitHub ссылки между заметками не кликаются, а блоки-подсказки видны как `> [!тип]`.
 3. Открой **[ROADMAP.md](ROADMAP.md)** и начни с квартала 1.
 
 ## ✅ Как отслеживать прогресс
