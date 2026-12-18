@@ -1,0 +1,18 @@
+[Unit]
+Requires=course-api.service
+After=course-api.service
+
+[Container]
+Image=docker.io/library/caddy:2-alpine
+ContainerName=course-caddy
+Network=course.network
+PublishPort=127.0.0.1:18080:80
+Volume=%h/container-course/config/Caddyfile:/etc/caddy/Caddyfile:ro
+PodmanArgs=--tmpfs=/data --tmpfs=/config
+
+[Service]
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
+

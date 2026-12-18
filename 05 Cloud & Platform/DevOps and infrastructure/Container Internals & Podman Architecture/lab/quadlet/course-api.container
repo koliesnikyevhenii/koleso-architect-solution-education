@@ -1,0 +1,18 @@
+[Unit]
+Requires=course-postgres.service course-redis.service course-otel.service
+After=course-postgres.service course-redis.service course-otel.service
+
+[Container]
+Image=localhost/course-api:dev
+ContainerName=course-api
+Network=course.network
+Secret=course-db-password
+Environment=OTEL_SERVICE_NAME=course-api OTEL_EXPORTER_OTLP_ENDPOINT=http://course-otel:4317
+ReadOnly=true
+
+[Service]
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
+

@@ -1,0 +1,14 @@
+[Unit]
+Requires=course-otel.service
+After=course-otel.service
+
+[Container]
+Image=docker.io/prom/prometheus:v3.2.1
+ContainerName=course-prometheus
+Network=course.network
+Volume=%h/container-course/config/prometheus.yaml:/etc/prometheus/prometheus.yml:ro
+PodmanArgs=--tmpfs=/prometheus:rw,mode=1777
+
+[Service]
+Restart=on-failure
+

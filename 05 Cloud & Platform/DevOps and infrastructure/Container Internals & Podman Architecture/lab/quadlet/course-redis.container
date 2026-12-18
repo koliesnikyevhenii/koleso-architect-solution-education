@@ -1,0 +1,8 @@
+[Container]
+Image=docker.io/library/redis:7-alpine
+ContainerName=course-redis
+Network=course.network
+
+[Service]
+Restart=on-failure
+

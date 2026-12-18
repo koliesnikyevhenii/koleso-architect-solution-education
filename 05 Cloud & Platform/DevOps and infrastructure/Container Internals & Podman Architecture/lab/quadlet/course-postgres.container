@@ -1,0 +1,11 @@
+[Container]
+Image=docker.io/library/postgres:17-alpine
+ContainerName=course-postgres
+Network=course.network
+Volume=course-pg.volume:/var/lib/postgresql/data
+Environment=POSTGRES_DB=course POSTGRES_USER=course
+Secret=course-db-password,type=env,target=POSTGRES_PASSWORD
+
+[Service]
+Restart=on-failure
+
