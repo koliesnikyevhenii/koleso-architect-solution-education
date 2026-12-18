@@ -191,7 +191,7 @@ Keycloak: клиент `worker` → *Credentials → Client Authenticator = Sign
 | Azure App Service / VM | Managed identity → токен Entra | `ManagedIdentityCredential` / `DefaultAzureCredential` |
 | AKS | Workload Identity: SA token pod'а ↔ federated credential на user-assigned MI | `WorkloadIdentityCredential` |
 | EKS | EKS Pod Identity / IRSA → роль IAM | AWS SDK default credential chain |
-| GitHub Actions / Bitbucket | OIDC-токен job'а → federated credential / IAM role | см. [[CI-CD, Platform Engineering и SRE — курс/03 — OIDC federation и секреты в CI|OIDC federation в CI]] |
+| GitHub Actions / Bitbucket | OIDC-токен job'а → federated credential / IAM role | см. [[CI-CD, Platform Engineering и SRE — курс/03 — OIDC federation и секреты в CI\|OIDC federation в CI]] |
 | Keycloak | SA token K8s как client assertion ⚠️ (federated client authentication появилась в 26.x как preview — проверь статус в своей версии) | form post как выше |
 
 ### 4. Token exchange (Keycloak Standard Token Exchange V2, 26.2+)

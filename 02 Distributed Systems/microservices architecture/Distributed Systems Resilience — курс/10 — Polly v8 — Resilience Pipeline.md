@@ -42,10 +42,10 @@ flowchart LR
 | # | Стратегия | Почему здесь |
 |---|---|---|
 | 1 | **Fallback** | Последний рубеж: ловит всё, что не спасли внутренние (в т.ч. `BrokenCircuitException`, total timeout) |
-| 2 | **Total timeout** | Ограничивает всю операцию с повторами и паузами ([[02 — Timeout и Timeout Budget|урок 2]]) |
+| 2 | **Total timeout** | Ограничивает всю операцию с повторами и паузами ([[02 — Timeout и Timeout Budget\|урок 2]]) |
 | 3 | **Retry** (или **Hedging**) | Повторяет попытку целиком — сквозь breaker и attempt timeout |
 | 4 | **Circuit breaker** | Видит **каждую** попытку; когда Open — retry получает быстрый отказ |
-| 5 | **Rate/Concurrency limiter** | Bulkhead на уровне попытки ([[07 — Bulkhead Isolation и Load Shedding|урок 7]]) |
+| 5 | **Rate/Concurrency limiter** | Bulkhead на уровне попытки ([[07 — Bulkhead Isolation и Load Shedding\|урок 7]]) |
 | 6 | **Attempt timeout** | Ограничивает одну попытку; `TimeoutRejectedException` видят retry и breaker |
 
 Типичные ошибки порядка:

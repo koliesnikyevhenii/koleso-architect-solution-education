@@ -50,6 +50,7 @@ $$ m = \frac{20 - \text{conserve\_memory}}{\sqrt{\text{LDS}_{MB}}} $$
 **Наблюдение**: событие `SizeAdaptationTuning` (поля `TotalSOHStableSize` = LDS, `TcpToConsider` = TCP) приходит раз в несколько GC; в PerfView — как `GC/DynamicTraceEvent`. Приближения: «% Pause Time» ≈ TCP, «Gen0 Alloc (MB)» ≈ бюджет.
 
 **Включение/выключение**:
+
 | Где | Настройка |
 |---|---|
 | csproj | `<GarbageCollectionAdaptationMode>0</GarbageCollectionAdaptationMode>` (0 — выкл, 1 — вкл) |

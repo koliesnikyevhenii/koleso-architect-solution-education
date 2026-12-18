@@ -29,6 +29,7 @@ dotnet publish -c Release -r win-x64 -p:PublishSingleFile=true --self-contained 
 - **self-contained single-file** — внутри весь runtime; нативные части runtime (`coreclr`, `clrjit`, `hostfxr`, `hostpolicy`) **статически слинкованы** в специальный хост `singlefilehost` (с .NET 6 на Windows/Linux/macOS ⚠️ — проверяй список исключений, например `mscordaccore` для отладки).
 
 Свойства:
+
 | Свойство | Эффект |
 |---|---|
 | `IncludeNativeLibrariesForSelfExtract` | включить нативные библиотеки приложения в бандл (они будут **распакованы** во временную папку при старте) |

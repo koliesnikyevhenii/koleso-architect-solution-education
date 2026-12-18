@@ -27,21 +27,21 @@ estimated_hours: 24
 
 | # | Модуль | Минуты | Материалы |
 | --- | --- | ---: | --- |
-| 01 | Tailwind Fundamentals | 90 | [[01 - Theory|Читать]] · [[01 - Hands-on Lab|Практика]] · [[01 - Checklist|Приёмка]] |
-| 02 | Tailwind Internals | 90 | [[02 - Theory|Читать]] · [[02 - Hands-on Lab|Практика]] · [[02 - Checklist|Приёмка]] |
-| 03 | Design Tokens and Design Systems | 90 | [[03 - Theory|Читать]] · [[03 - Hands-on Lab|Практика]] · [[03 - Checklist|Приёмка]] |
-| 04 | Modern CSS Layout | 90 | [[04 - Theory|Читать]] · [[04 - Hands-on Lab|Практика]] · [[04 - Checklist|Приёмка]] |
-| 05 | Headless UI and Reka UI | 90 | [[05 - Theory|Читать]] · [[05 - Hands-on Lab|Практика]] · [[05 - Checklist|Приёмка]] |
-| 06 | shadcn-vue Architecture | 90 | [[06 - Theory|Читать]] · [[06 - Hands-on Lab|Практика]] · [[06 - Checklist|Приёмка]] |
-| 07 | Component Architecture | 100 | [[07 - Theory|Читать]] · [[07 - Hands-on Lab|Практика]] · [[07 - Checklist|Приёмка]] |
-| 08 | Theming and Dark Mode | 70 | [[08 - Theory|Читать]] · [[08 - Hands-on Lab|Практика]] · [[08 - Checklist|Приёмка]] |
-| 09 | Forms and Validation | 95 | [[09 - Theory|Читать]] · [[09 - Hands-on Lab|Практика]] · [[09 - Checklist|Приёмка]] |
-| 10 | Data Tables | 95 | [[10 - Theory|Читать]] · [[10 - Hands-on Lab|Практика]] · [[10 - Checklist|Приёмка]] |
-| 11 | Nuxt Integration SSR and Hydration | 110 | [[11 - Theory|Читать]] · [[11 - Hands-on Lab|Практика]] · [[11 - Checklist|Приёмка]] |
-| 12 | Accessibility WCAG 2.2 AA | 90 | [[12 - Theory|Читать]] · [[12 - Hands-on Lab|Практика]] · [[12 - Checklist|Приёмка]] |
-| 13 | Component Testing | 100 | [[13 - Theory|Читать]] · [[13 - Hands-on Lab|Практика]] · [[13 - Checklist|Приёмка]] |
-| 14 | Production Architecture and Performance | 90 | [[14 - Theory|Читать]] · [[14 - Hands-on Lab|Практика]] · [[14 - Checklist|Приёмка]] |
-| 15 | Final Project Robotics Control Center | 140 | [[15 - Theory|Читать]] · [[15 - Hands-on Lab|Практика]] · [[15 - Checklist|Приёмка]] |
+| 01 | Tailwind Fundamentals | 90 | [[01 - Theory\|Читать]] · [[01 - Hands-on Lab\|Практика]] · [[01 - Checklist\|Приёмка]] |
+| 02 | Tailwind Internals | 90 | [[02 - Theory\|Читать]] · [[02 - Hands-on Lab\|Практика]] · [[02 - Checklist\|Приёмка]] |
+| 03 | Design Tokens and Design Systems | 90 | [[03 - Theory\|Читать]] · [[03 - Hands-on Lab\|Практика]] · [[03 - Checklist\|Приёмка]] |
+| 04 | Modern CSS Layout | 90 | [[04 - Theory\|Читать]] · [[04 - Hands-on Lab\|Практика]] · [[04 - Checklist\|Приёмка]] |
+| 05 | Headless UI and Reka UI | 90 | [[05 - Theory\|Читать]] · [[05 - Hands-on Lab\|Практика]] · [[05 - Checklist\|Приёмка]] |
+| 06 | shadcn-vue Architecture | 90 | [[06 - Theory\|Читать]] · [[06 - Hands-on Lab\|Практика]] · [[06 - Checklist\|Приёмка]] |
+| 07 | Component Architecture | 100 | [[07 - Theory\|Читать]] · [[07 - Hands-on Lab\|Практика]] · [[07 - Checklist\|Приёмка]] |
+| 08 | Theming and Dark Mode | 70 | [[08 - Theory\|Читать]] · [[08 - Hands-on Lab\|Практика]] · [[08 - Checklist\|Приёмка]] |
+| 09 | Forms and Validation | 95 | [[09 - Theory\|Читать]] · [[09 - Hands-on Lab\|Практика]] · [[09 - Checklist\|Приёмка]] |
+| 10 | Data Tables | 95 | [[10 - Theory\|Читать]] · [[10 - Hands-on Lab\|Практика]] · [[10 - Checklist\|Приёмка]] |
+| 11 | Nuxt Integration SSR and Hydration | 110 | [[11 - Theory\|Читать]] · [[11 - Hands-on Lab\|Практика]] · [[11 - Checklist\|Приёмка]] |
+| 12 | Accessibility WCAG 2.2 AA | 90 | [[12 - Theory\|Читать]] · [[12 - Hands-on Lab\|Практика]] · [[12 - Checklist\|Приёмка]] |
+| 13 | Component Testing | 100 | [[13 - Theory\|Читать]] · [[13 - Hands-on Lab\|Практика]] · [[13 - Checklist\|Приёмка]] |
+| 14 | Production Architecture and Performance | 90 | [[14 - Theory\|Читать]] · [[14 - Hands-on Lab\|Практика]] · [[14 - Checklist\|Приёмка]] |
+| 15 | Final Project Robotics Control Center | 140 | [[15 - Theory\|Читать]] · [[15 - Hands-on Lab\|Практика]] · [[15 - Checklist\|Приёмка]] |
 
 ## Progress Tracker
 

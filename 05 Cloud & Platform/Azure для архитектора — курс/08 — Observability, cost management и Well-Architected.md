@@ -48,7 +48,7 @@ flowchart LR
 
 | Сигнал | Источник | Зачем |
 |---|---|---|
-| Availability / latency публичных страниц | Requests + availability tests (standard test) | SLI для SLO (см. [[CI-CD, Platform Engineering и SRE — курс/00 — Оглавление|SRE-курс]]) |
+| Availability / latency публичных страниц | Requests + availability tests (standard test) | SLI для SLO (см. [[CI-CD, Platform Engineering и SRE — курс/00 — Оглавление\|SRE-курс]]) |
 | Ошибки 5xx по маршрутам | Requests | Отличить 404-боты от реальных отказов |
 | Cache hit Front Door / output cache | FD metrics, custom metric | Главный рычаг latency и стоимости |
 | Время публикации и распространения на SUBSCRIBER | Custom metric (cache refresher) | Редактор: «опубликовал, а на сайте старое» |

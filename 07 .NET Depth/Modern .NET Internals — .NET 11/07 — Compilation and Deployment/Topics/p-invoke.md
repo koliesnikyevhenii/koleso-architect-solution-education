@@ -48,6 +48,7 @@ static extern int MessageBoxW(IntPtr hWnd, string text, string caption, uint typ
 - Иначе — вызов через IL-стаб (сам стаб также содержит inline-переход).
 
 **Маршалинг по умолчанию (`DllImport`, runtime marshalling):**
+
 | Managed | Native по умолчанию |
 |---|---|
 | `string` (CharSet.Ansi) | `char*` ANSI на Windows, **UTF-8 на Unix**, копия |

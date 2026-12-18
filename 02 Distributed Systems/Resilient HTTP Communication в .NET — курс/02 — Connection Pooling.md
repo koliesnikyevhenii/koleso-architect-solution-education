@@ -42,7 +42,7 @@ stateDiagram-v2
 
 | Свойство | Default | Типичное значение | Зачем |
 |---|---|---|---|
-| `PooledConnectionLifetime` | ∞ | 2–15 мин | DNS refresh, балансировка ([[04 — DNS Refresh|урок 4]]) |
+| `PooledConnectionLifetime` | ∞ | 2–15 мин | DNS refresh, балансировка ([[04 — DNS Refresh\|урок 4]]) |
 | `PooledConnectionIdleTimeout` | 1 мин ⚠️ | 30 с–2 мин | меньше, чем idle-timeout сервера / LB |
 | `MaxConnectionsPerServer` | ∞ | 20–200 для HTTP/1.1 | bulkhead, защита партнёра |
 | `ConnectTimeout` | ∞ | 2–5 с | быстрый отказ на недоступном хосте |

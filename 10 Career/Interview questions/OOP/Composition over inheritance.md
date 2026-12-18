@@ -230,6 +230,7 @@ builder.Services.Decorate<IProductRepository, CachingProductRepository>();
 ## 5. .NET in the real world
 
 **Composition**
+
 | Where | How it composes |
 |---|---|
 | ASP.NET Core middleware | Each middleware gets the `next` `RequestDelegate` and wraps it: a chain of functions, not a class hierarchy |
@@ -245,6 +246,7 @@ await JsonSerializer.SerializeAsync(gzip, data);                          // wri
 ```
 
 **Inheritance used sensibly**
+
 | Where | Why it works |
 |---|---|
 | `ControllerBase` | A framework extension point: shared plumbing (`Ok()`, `NotFound()`, `ModelState`), shallow hierarchy |

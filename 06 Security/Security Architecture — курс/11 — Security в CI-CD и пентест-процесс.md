@@ -131,13 +131,11 @@ docker run --rm -v "$PWD:/zap/wrk" ghcr.io/zaproxy/zaproxy:stable \
 
 Шаблон triage находки пентеста (`docs/security/pentest-2026-q1.md`):
 
-```markdown
 | ID | Находка | CVSS | Контекст | Решение | Owner | Срок | Регресс-тест | Retest |
 |---|---|---|---|---|---|---|---|---|
 | PT-04 | IDOR в /api/orders/{id} | 7.5 | PII членов, эксплуатируется любым членом | Fix: OrderOwnerHandler | BE lead | 72 ч | OrdersAuthorizationTests | ✅ |
 | PT-09 | Server: Kestrel в заголовках | 3.1 | Fingerprinting | Fix: AddServerHeader=false | DevOps | релиз | HeadersTests | ✅ |
 | PT-11 | Отсутствует CSP | 4.3 | Rich text из Umbraco RTE | Fix: CSP report-only → enforce | FE lead | 2 нед | ZAP rule 10038 | ⏳ |
-```
 
 ## Грабли
 
