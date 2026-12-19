@@ -424,3 +424,6 @@ FodyWeavers.xsd
 
 # Official VS Code C# Dev Kit Extension exclusion
 #*.lscache
+
+# Personal notes kept only in the Obsidian vault (e.g. "<course>/Мои заметки/")
+Мои заметки/
