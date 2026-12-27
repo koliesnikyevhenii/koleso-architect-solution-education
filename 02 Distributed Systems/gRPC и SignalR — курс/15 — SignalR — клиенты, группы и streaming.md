@@ -3,54 +3,163 @@
 # Урок 15 — SignalR: клиенты, группы и streaming
 
 > [!summary] Коротко
-> Адресация сообщений в SignalR: `Clients.All / Caller / Others / Client(id) / User(userId) / Group(name)` и их `Except`-варианты. Пушить можно **не только из hub'а**, но из любого места через **`IHubContext<THub, TClient>`** — например из `BackgroundService`, который читает gRPC-стрим (мост gRPC → SignalR). Hub умеет **streaming** в обе стороны (`IAsyncEnumerable<T>` / `ChannelReader<T>`) и **client results** — сервер вызывает метод клиента и ждёт ответ.
+> В уроке 14 у нас появился `FleetHub`: браузер подключается, вызывает `SubscribeRobot`, получает `Alert`. Но настоящих данных о роботах на экране пока нет. Телеметрия живёт в `Fleet.Api` и приходит gRPC-стримом (урок 4), а браузер gRPC-стрим читать не умеет. Этот урок соединяет два мира.
+>
+> Что для этого нужно:
+> 1. **Адресация.** Сообщение можно отправить всем, одному соединению, всем вкладкам одного пользователя или **группе**. Группа в Fleet — это «все, кто смотрит робота r7» (`robot:r7`).
+> 2. **Отправка не из hub'а.** Hub живёт только во время вызова клиента. Фоновый сервис, который читает gRPC-стрим, пушит через **`IHubContext<THub, TClient>`**. Так получается **мост gRPC → SignalR**.
+> 3. **Троттлинг.** Робот шлёт 5 сообщений в секунду, а глазу оператора хватает одного. Мост прореживает поток, иначе дашборд утонет.
+> 4. **Streaming в обе стороны.** История телеметрии течёт с сервера в браузер (`IAsyncEnumerable<T>`), команды джойстика — из браузера на сервер и дальше в gRPC bidi к роботу (урок 6).
+> 5. **Client results.** Сервер может спросить конкретного оператора «Отправить r7 в зону B?» и дождаться ответа.
 
 ## Цель
 
-Связать уроки 4 и 14: `TelemetryBridge` читает `WatchTelemetry` из `Fleet.Api` и раздаёт по группам `robot:{id}`; добавить .NET-клиент hub'а, server→client streaming истории, client→server streaming команд и client results для подтверждения оператором.
+После урока ты сможешь:
+
+1. Выбрать правильную адресацию сообщения (`All`, `Caller`, `Client`, `User`, `Group`, `Except`-варианты) и объяснить, почему группа — это не права доступа.
+2. Написать фоновый мост gRPC → SignalR через `IHubContext` с переподключением и троттлингом.
+3. Посчитать, сколько сообщений в секунду уходит операторам, и уменьшить этот поток на порядки.
+4. Сделать server-to-client streaming (история) и client-to-server streaming (телеуправление) и понимать, кто и как их отменяет.
+5. Использовать client results с таймаутом и понимать, когда лучше обойтись без них.
+6. Подключиться к hub'у из .NET-клиента (smoke-тест, бот, консоль оператора) и добавить hub filter для аудита.
+
+## Где мы в курсе и зачем этот урок
+
+Вспомним, что уже есть в Fleet:
+
+- **Урок 4 (server streaming).** `Fleet.Api` отдаёт `WatchTelemetry` — бесконечный поток сообщений `Telemetry` по выбранным роботам, с heartbeat'ами, чтобы мёртвые подписки было видно.
+- **Урок 6 (bidirectional streaming).** `Teleop` — двусторонний стрим: команды `TeleopCommand` идут к роботу, подтверждения `TeleopAck` возвращаются. Обрыв стрима означает остановку моторов.
+- **Урок 9 (gRPC-Web).** Браузер умеет только unary и server streaming через gRPC-Web. Client streaming и bidi ему недоступны, поэтому телеуправление из браузера напрямую по gRPC невозможно.
+- **Урок 14 (SignalR hubs).** `Fleet.Dashboard` с `FleetHub`: соединение, negotiate, транспорты, `SubscribeRobot` добавляет соединение в группу `robot:{id}`. Но в эту группу пока никто ничего не отправляет.
+
+Проблема: в диспетчерской 50 операторов. Каждый смотрит «своих» роботов на карте и иногда берёт одного на ручное управление. Данные есть в `Fleet.Api`, экран есть в браузере, а моста между ними нет. Этот урок строит мост в обе стороны.
+
+Что будет дальше с результатом урока:
+
+| Результат урока | Где используется |
+|---|---|
+| `TelemetryBridge` с группами `robot:{id}` и `all-robots` | Урок 16: при нескольких экземплярах Dashboard мост становится источником дублей, его надо делать единственным; урок 18: поломка 10 «Redis backplane + мост на обоих экземплярах» |
+| Проверка «можно ли подписаться» в `SubscribeRobot` (пока только существование робота) | Урок 16: настоящая авторизация подписки по правам оператора |
+| `Teleop` через SignalR client stream → gRPC bidi | Урок 16: доступ только роли `operator`; урок 18: поломка 12 «убить Teleop-клиент — робот едет дальше» |
+| Троттлинг и снимок флота | Урок 17: аргумент «push вместо поллинга» в ADR; урок 18: пункт чек-листа «мост gRPC → SignalR с троттлингом» |
+| .NET-клиент hub'а | Урок 16: проверка backplane между экземплярами; урок 18: воспроизведение поломок 8–10 |
+| `AuditHubFilter` | Урок 16: вместе с JWT в журнале появляется настоящий пользователь (`sub`), а не анонимное соединение; урок 18: разбор «что увидел в логах» для поломок |
 
 ## Термины
 
-- **`IHubContext<THub, TClient>`** — отправка сообщений вне hub'а (нет `Caller`, нет `Context`).
-- **Group** — именованный набор соединений; создаётся неявно при добавлении, хранится в памяти сервера (или backplane).
-- **User** — все соединения одного `UserIdentifier` (по умолчанию claim `NameIdentifier`; `IUserIdProvider` — своё правило).
-- **Server-to-client streaming** — метод hub'а возвращает `IAsyncEnumerable<T>` или `ChannelReader<T>`.
-- **Client-to-server streaming** — параметр метода hub'а `IAsyncEnumerable<T>` / `ChannelReader<T>`.
-- **Client results** (.NET 7+) — `await Clients.Client(id).InvokeAsync<T>(...)` / метод `Task<T>` в strongly typed интерфейсе.
-- **Hub filter** (`IHubFilter`) — аналог interceptor'а для hub'ов.
+- **`IHubContext<THub, TClient>`** — способ отправить сообщения клиентам hub'а **из любого места** приложения: фонового сервиса, контроллера, обработчика события. В Fleet через него пушит `TelemetryBridge`. У него нет `Caller` и `Context`: вне вызова клиента нет «того, кто вызвал».
+- **Group (группа)** — именованный набор соединений. Создаётся сам при первом добавлении и исчезает, когда в нём никого нет. Хранится в памяти сервера (или пересылается через backplane, урок 16). В Fleet: `robot:r7` — все, кто смотрит r7; `all-robots` — все, кто подписан на тревоги по флоту.
+- **User (пользователь)** — все соединения одного `UserIdentifier`: оператор открыл дашборд на двух мониторах и на планшете — это три соединения одного пользователя. По умолчанию идентификатор берётся из claim `NameIdentifier`, своё правило задаёт `IUserIdProvider` (урок 16).
+- **Server-to-client streaming** — метод hub'а возвращает поток (`IAsyncEnumerable<T>` или `ChannelReader<T>`), и клиент получает элементы по мере готовности. В Fleet — история телеметрии за час для графика.
+- **Client-to-server streaming** — метод hub'а принимает поток (`IAsyncEnumerable<T>` или `ChannelReader<T>`) параметром. В Fleet — поток команд джойстика.
+- **Client results** (.NET 7+) — сервер вызывает метод **конкретного** клиента и ждёт от него ответ: `Task<bool> ConfirmAction(string question)`. В Fleet — подтверждение оператором отправки робота в другую зону.
+- **Hub filter** (`IHubFilter`) — код, который выполняется вокруг каждого вызова метода hub'а. Аналог interceptor'а из урока 8, только для SignalR. В Fleet — аудит «кто какой метод вызвал».
+- **Троттлинг (throttling)** — сознательное прореживание потока: из 5 сообщений в секунду отправить одно, самое свежее. Для телеметрии на экране старые значения не нужны, нужно последнее.
+- **Мост (bridge)** — компонент, который читает поток из одной технологии и пишет в другую. Здесь — `BackgroundService`, который читает gRPC-стрим и пушит в SignalR.
 
 ## Теория
 
+### 1. Аналогия: диспетчерская и громкая связь
+
+Представь диспетчерскую такси. По рации от машин непрерывно идут доклады (это gRPC-стрим из `Fleet.Api`). В зале сидят диспетчеры, у каждого свой участок города. Старший смены слушает рацию и раздаёт информацию:
+
+- «Всем внимание: на мосту авария» — объявление на весь зал (`Clients.All`).
+- «Иванов, это тебе» — лично одному (`Clients.Client(id)`).
+- «Иванову — на все его телефоны: рабочий, мобильный» — всем устройствам человека (`Clients.User(userId)`).
+- «Всем, кто ведёт северный район» — по участку (`Clients.Group("zone:north")`).
+
+Важно: старший **не пересказывает** каждое слово из рации. Машина докладывает координаты пять раз в секунду, а диспетчеру достаточно видеть точку на карте раз в секунду. Старший прореживает поток и передаёт главное. А тревожные доклады («авария, водитель не отвечает») — передаёт сразу, без ожидания.
+
+И ещё: если диспетчер сказал «дайте мне северный район», это ещё не значит, что ему разрешено его вести. Проверку прав делает начальник смены, а не громкая связь. Ровно так же группа SignalR — просто список соединений, а не права доступа.
+
+### 2. Кому отправить: адресация
+
+Hub и `IHubContext` дают одинаковый набор «адресов». Вот как каждый из них используется в Fleet:
+
+| API | Кому уходит сообщение | Пример в Fleet |
+|---|---|---|
+| `Clients.All` | Всем соединениям hub'а | «Плановое обновление Dashboard через 5 минут» |
+| `Clients.Caller` | Тому, кто вызвал метод (только внутри hub'а) | Ответ «вы подписаны на r7» |
+| `Clients.Others` | Всем, кроме вызвавшего | «Оператор Анна взяла r7 на ручное управление» |
+| `Clients.Client(id)` / `Clients(ids)` | Конкретным соединениям | Вопрос `ConfirmAction` одному оператору |
+| `Clients.User(userId)` / `Users(...)` | Всем вкладкам и устройствам пользователя | «Ваша смена заканчивается» — на все мониторы оператора |
+| `Clients.Group(name)` / `Groups(...)` | Членам групп | Телеметрия r7 — группе `robot:r7` |
+| `Clients.GroupExcept(name, ids)` / `OthersInGroup(name)` | Группе, кроме указанных | «Управление r7 перешло к Анне» — всем смотрящим r7, кроме самой Анны |
+| `Clients.AllExcept(ids)` | Всем, кроме указанных | Редко; рассылка всем, кроме служебных соединений |
+
+Как читать таблицу: первые две строки — про «здесь и сейчас» (кто вызвал), середина — про конкретных людей и соединения, последние — про темы подписки. Для потоковых данных почти всегда нужна **группа**: она отвязывает отправителя от того, кто сейчас подключён. Мост не знает, какие операторы смотрят r7, — он просто отправляет в `robot:r7`.
+
+### 3. Группы — это не авторизация
+
+Группа — это просто список ConnectionId на сервере. `Groups.AddToGroupAsync` проверяет только одно: что такое соединение существует. Если метод `SubscribeRobot` добавит в группу любого, кто попросил, любой оператор сможет смотреть телеметрию любого робота, включая роботов другого объекта.
+
+Поэтому права проверяются **в момент подписки** — в твоём коде метода hub'а, до вызова `AddToGroupAsync`. Сейчас `SubscribeRobot` проверяет только, что робот существует; в уроке 16 добавим проверку «этот оператор имеет право видеть этого робота».
+
+Ещё одно следствие: у SignalR нет API «перечислить участников группы». Нужно знать, сколько операторов смотрят r7, или кто держит управление, — веди учёт сам (в `Context.Items`, в БД или в Redis).
+
+### 4. Почему мост работает через `IHubContext`, а не через hub
+
+В уроке 14 мы выяснили: экземпляр hub'а создаётся **на каждый вызов** клиента и исчезает после него. Hub — как оператор call-центра, который существует только на время звонка. А мосту нужно отправлять сообщения постоянно, когда никто ничего не вызывал: пришла телеметрия — разослать.
+
+`IHubContext<FleetHub, IFleetClient>` — это «громкая связь» без звонка: singleton-сервис, через который любой код отправляет сообщения клиентам hub'а. Поэтому в мосте нет `Clients.Caller` (вызывающего нет), зато есть все остальные адреса.
+
 ```mermaid
 flowchart LR
-    API[Fleet.Api gRPC] -->|WatchTelemetry stream| BR[TelemetryBridge : BackgroundService]
-    BR -->|IHubContext.Clients.Group robot:r7| HUB[(SignalR connections)]
+    API[Fleet.Api gRPC] -->|WatchTelemetry stream, 5 Гц на робота| BR[TelemetryBridge : BackgroundService]
+    BR -->|последнее значение раз в 1 с| HUB[(SignalR connections)]
+    BR -->|Fault — сразу| HUB
     HUB --> O1[Оператор A — группа robot:r7]
     HUB --> O2[Оператор B — группа robot:r9]
-    HUB --> O3[Админ — группа all-robots]
-    O1 -->|invoke SendTeleop| H[FleetHub] -->|gRPC Teleop bidi| API
+    HUB --> O3[Старший смены — группа all-robots]
+    O1 -->|SignalR client stream: джойстик| H[FleetHub.Teleop] -->|gRPC Teleop bidi| API
 ```
 
-### Адресация
+Как читать схему: сверху поток идёт **из** `Fleet.Api` **к** операторам через мост; внизу — обратный путь: джойстик оператора → SignalR → hub → gRPC bidi → робот. Это два разных механизма: вверху фоновый сервис и `IHubContext`, внизу — метод hub'а, который живёт, пока открыт поток команд.
 
-| API | Кому |
-|---|---|
-| `Clients.All` | Всем соединениям hub'а |
-| `Clients.Caller` | Вызвавшему (только в hub'е) |
-| `Clients.Others` | Всем, кроме вызвавшего |
-| `Clients.Client(id)` / `Clients(ids)` | Конкретным соединениям |
-| `Clients.User(userId)` / `Users(...)` | Всем вкладкам/устройствам пользователя |
-| `Clients.Group(name)` / `Groups(...)` | Членам групп |
-| `Clients.GroupExcept(name, ids)` / `OthersInGroup(name)` | Группе, кроме указанных |
-| `Clients.AllExcept(ids)` | Всем, кроме |
+### 5. Троттлинг на цифрах
 
-### Группы — не authorization
+Посчитаем, что будет, если мост пересылает всё как есть. Робот шлёт телеметрию 5 раз в секунду. Роботов 100. Допустим, каждый оператор держит на экране карту всего флота, то есть подписан на всех роботов. Операторов 50.
 
-Группа — это просто список ConnectionId. SignalR **не проверяет**, имеет ли пользователь право быть в группе — это делает ваш метод `SubscribeRobot` (урок 16). И SignalR не даёт API «перечислить участников группы» — если нужно, ведите учёт сами.
+| Вариант | Расчёт | Сообщений в секунду на операторов |
+|---|---|---|
+| Пересылать всё | 100 роботов × 5 Гц × 50 операторов | **25 000** |
+| Троттлинг до 1 Гц на робота | 100 × 1 Гц × 50 | **5 000** |
+| Снимок флота раз в секунду (одно сообщение со всеми роботами) | 1 сообщение × 50 операторов | **50** |
+| Группы: оператор смотрит только своих ~5 роботов, 1 Гц | 5 × 1 Гц × 50 | **250** |
+
+Как читать: первая строка — наивный мост; он отправляет в 500 раз больше, чем нужно, и браузер будет тратить процессор на перерисовку точек, которые глаз не успевает заметить. Вторая — простой троттлинг: «последнее значение на робота раз в секунду». Третья — объединение (batching): вместо 100 сообщений одно сообщение-снимок со всеми роботами. Четвёртая — группы по интересам: каждый получает только своё.
+
+На практике сочетают: детальная телеметрия «своих» роботов — по группам `robot:{id}` раз в секунду, общая карта — снимком флота раз в 1–2 секунды, тревоги — сразу. Важное правило: **тревоги не троттлятся**. `Fault` (робот застрял, упал заряд, сработал E-Stop) уходит немедленно.
+
+При росте до 200 роботов и 500 зрителей (урок 17) наивный вариант дал бы 500 000 сообщений в секунду. С троттлингом и снимками — сотни. Именно поэтому троттлинг — архитектурное решение, а не «оптимизация потом».
+
+### 6. Streaming в SignalR: в обе стороны
+
+SignalR умеет то, что недоступно браузеру в gRPC-Web, — потоки в обе стороны поверх одного соединения.
+
+**С сервера в браузер (server-to-client).** Метод hub'а возвращает `IAsyncEnumerable<T>`. Клиент вызывает `connection.stream(...)` и получает элементы по одному. Пример в Fleet: график телеметрии r7 за последний час — сотни точек, которые удобнее отдать потоком, чем одним огромным сообщением (вспомни лимит 32 KB из урока 14). Если оператор закрыл график, клиент отменяет подписку, и на сервере срабатывает `CancellationToken` — чтение из базы прекращается.
+
+**Из браузера на сервер (client-to-server).** Метод hub'а принимает `IAsyncEnumerable<T>` параметром. Клиент передаёт `Subject` и пишет в него значения. Пример в Fleet: джойстик — каждое движение ручки становится элементом потока. Hub читает поток и пишет команды в gRPC bidi `Teleop` к роботу. Так SignalR закрывает разрыв из урока 9: браузер → SignalR (WebSocket) → Dashboard → gRPC bidi → `Fleet.Api` → робот.
+
+**Безопасность телеуправления.** Если связь браузера с Dashboard оборвалась, `Context.ConnectionAborted` отменяется, gRPC-вызов `Teleop` закрывается, а сервер `Fleet.Api` в `finally` останавливает моторы (урок 6). Плюс watchdog на самом роботе: нет команд N миллисекунд — стоп. Сеть никогда не должна быть единственной защитой (см. [[GROUND Robotic Complex]]).
+
+### 7. Client results: сервер спрашивает клиента
+
+Обычно клиент вызывает сервер и ждёт ответа. Client results — обратное: сервер вызывает метод клиента и ждёт результат. Пример: сервис миссий хочет отправить r7 в зону B, но правило требует подтверждения оператора. Сервер вызывает `ConfirmAction("Отправить r7 в зону B?")` у конкретного оператора, браузер показывает диалог, ответ `true/false` возвращается на сервер.
+
+Ограничения, которые важно знать:
+
+- Только **одному** клиенту: `Clients.Client(id)`. Группе или всем — нельзя (чей ответ брать?).
+- Если вызывать из метода hub'а, нужно `MaximumParallelInvocationsPerClient > 1`: иначе сервер ждёт ответа клиента, а клиент не может ответить, пока не закончится текущий вызов, — взаимная блокировка.
+- Обязательно **таймаут**. Оператор закрыл вкладку или ушёл на обед — без таймаута сервер ждёт вечно.
+
+И архитектурная оговорка: client results делают серверный процесс зависимым от того, что браузер ответит прямо сейчас. Для бизнес-подтверждений, которые могут ждать минуты, надёжнее модель «команда в статусе "ждёт подтверждения"» + REST-эндпоинт подтверждения: состояние хранится в БД и переживает перезапуск сервера.
 
 ## Практика
 
-### Мост gRPC → SignalR
+### Шаг 1. Мост gRPC → SignalR с переподключением
+
+Сначала базовая версия моста из исходного урока: читаем `WatchTelemetry`, пропускаем heartbeat'ы, пушим в группы, при обрыве переподключаемся с экспоненциальной паузой.
 
 ```csharp
 public sealed class TelemetryBridge(
@@ -71,7 +180,7 @@ public sealed class TelemetryBridge(
                     if (t.PayloadCase == Telemetry.PayloadOneofCase.Heartbeat) continue;
                     delay = TimeSpan.FromSeconds(1);
 
-                    var dto = new TelemetryDto(t.RobotId, t.At.ToDateTime(), t.Lat, t.Lon, t.BatteryDelta);
+                    var dto = new TelemetryDto(t.RobotId, t.At.ToDateTime(), t.Lat, t.Lon, BatteryLevels.Apply(t.RobotId, t.BatteryDelta));
                     // fire-and-forget для конкретных клиентов: SendAsync завершается после записи в буферы соединений
                     await hub.Clients.Group($"robot:{t.RobotId}").Telemetry(dto);
 
@@ -91,13 +200,96 @@ public sealed class TelemetryBridge(
 // builder.Services.AddHostedService<TelemetryBridge>();
 ```
 
-> [!tip] Троттлинг
-> Робот шлёт 5 Гц, а браузеру хватит 1 Гц — агрегируйте в мосте (последнее значение на робота раз в N мс), иначе 100 роботов × 5 Гц × 50 операторов = 25 000 сообщений/с впустую.
+**Что заметить:**
+
+- **Бесконечный цикл с переподключением.** gRPC-стрим рано или поздно оборвётся: деплой `Fleet.Api`, перебалансировка, сеть. Мост не падает, а ждёт и подключается снова. Пауза растёт 1 → 2 → 4 … 30 с и сбрасывается на 1 с при первом успешном сообщении — это backoff из [[Distributed Systems Resilience — курс/04 — Exponential Backoff и Jitter|урока 4 курса Resilience]].
+- **`when (!stoppingToken.IsCancellationRequested)`** — при остановке приложения отмена — это нормальный выход, а не «потеря стрима», и в лог не надо писать предупреждение.
+- **Heartbeat пропускаем.** Он нужен только для того, чтобы стрим не считался мёртвым (урок 4); операторам он не интересен.
+- **Исправление относительно исходного урока: заряд.** В контракте `Telemetry` (урок 1) робот шлёт `battery_delta` — **изменение** заряда, а `TelemetryDto` из урока 14 содержит `Battery` — **уровень**. Исходный код передавал дельту как уровень, и на экране заряд прыгал около нуля. Мост должен хранить текущий уровень на робота и прибавлять дельту. Минимальный вариант:
+
+```csharp
+// Текущий уровень заряда на робота. Начальное значение в лабе — 100 %,
+// в проде — из карточки робота (GetRobot, урок 3) или из БД при старте моста.
+static class BatteryLevels
+{
+    private static readonly ConcurrentDictionary<string, int> Levels = new();
+
+    public static int Apply(string robotId, int delta) =>
+        Levels.AddOrUpdate(robotId, _ => Math.Clamp(100 + delta, 0, 100),
+                                    (_, level) => Math.Clamp(level + delta, 0, 100));
+}
+```
+
+- **`await hub.Clients...` не ждёт доставки.** Метод завершается, когда сообщение записано в буферы соединений, а не когда браузер его получил. SignalR — at-most-once (урок 14).
+
+### Шаг 2. Троттлинг: последнее значение раз в секунду, тревоги сразу
+
+Базовый мост пересылает каждое сообщение — 25 000 в секунду в худшем случае (раздел 5). Разделим мост на две части: читатель кладёт последнее значение на робота в словарь, а таймер раз в секунду рассылает накопленное.
+
+```csharp
+public sealed class ThrottledTelemetryBridge(
+    RobotService.RobotServiceClient grpc,
+    IHubContext<FleetHub, IFleetClient> hub,
+    ILogger<ThrottledTelemetryBridge> log) : BackgroundService
+{
+    private readonly ConcurrentDictionary<string, TelemetryDto> _latest = new();
+
+    protected override Task ExecuteAsync(CancellationToken stoppingToken) =>
+        Task.WhenAll(ReadLoopAsync(stoppingToken), PushLoopAsync(stoppingToken));
+
+    private async Task ReadLoopAsync(CancellationToken ct)
+    {
+        var delay = TimeSpan.FromSeconds(1);
+        while (!ct.IsCancellationRequested)
+        {
+            try
+            {
+                using var call = grpc.WatchTelemetry(new WatchTelemetryRequest(), cancellationToken: ct);
+                await foreach (var t in call.ResponseStream.ReadAllAsync(ct))
+                {
+                    if (t.PayloadCase == Telemetry.PayloadOneofCase.Heartbeat) continue;
+                    delay = TimeSpan.FromSeconds(1);
+
+                    _latest[t.RobotId] = new TelemetryDto(t.RobotId, t.At.ToDateTime(), t.Lat, t.Lon,
+                        BatteryLevels.Apply(t.RobotId, t.BatteryDelta));            // перезаписываем: нужен только последний
+
+                    if (t.PayloadCase == Telemetry.PayloadOneofCase.Fault)           // тревоги — без троттлинга
+                        await hub.Clients.Group("all-robots").Alert($"{t.RobotId}: {t.Fault.Code}");
+                }
+            }
+            catch (RpcException ex) when (!ct.IsCancellationRequested)
+            {
+                log.LogWarning(ex, "gRPC telemetry stream lost");
+            }
+            await Task.Delay(delay, ct);
+            delay = TimeSpan.FromSeconds(Math.Min(delay.TotalSeconds * 2, 30));
+        }
+    }
+
+    private async Task PushLoopAsync(CancellationToken ct)
+    {
+        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(1));
+        while (await timer.WaitForNextTickAsync(ct))
+        {
+            foreach (var robotId in _latest.Keys)
+                if (_latest.TryRemove(robotId, out var dto))                       // забираем и очищаем
+                    await hub.Clients.Group($"robot:{robotId}").Telemetry(dto);
+        }
+    }
+}
+```
+
+**Что заметить:**
+
+- **Словарь «последнее значение»** — суть троттлинга. Пять сообщений за секунду перезаписывают одно и то же место, на экран уходит только самое свежее. Промежуточные точки не нужны ни глазу, ни карте.
+- **`TryRemove`** — если робот за секунду ничего не прислал, ему ничего и не отправляем. Нет смысла повторять одну и ту же точку.
+- **Тревоги идут мимо словаря**, сразу из читателя. Задержка тревоги на секунду — уже плохо; потеря тревоги из-за перезаписи свежей телеметрией — недопустимо.
+- **Снимок флота** для общей карты — тот же приём: в `PushLoopAsync` раз в 1–2 секунды отправить в группу `fleet-map` одно сообщение со списком всех роботов (`FleetSnapshot(IReadOnlyList<TelemetryDto>)`). Это задание 1.
 
 > [!warning] Несколько экземпляров Dashboard
-> Каждый экземпляр запустит свой `TelemetryBridge` и подпишется на gRPC-стрим. Это нормально, **если** каждый пушит только своим соединениям (без backplane). С Redis backplane (урок 16) — получите дубли: тогда мост должен быть один (leader election) или без backplane, или фильтровать.
+> Каждый экземпляр Dashboard запустит свой мост и подпишется на gRPC-стрим. Это нормально, **если** каждый пушит только своим соединениям (без backplane). С Redis backplane (урок 16) получатся дубли: каждое сообщение отправят оба экземпляра, и backplane доставит его всем дважды. Тогда мост должен быть один (leader election или отдельный процесс-«мост») либо обходиться без backplane. Подробно — в уроке 16.
 
-### Server-to-client streaming: история телеметрии
+### Шаг 3. Server-to-client streaming: история телеметрии
 
 ```csharp
 public async IAsyncEnumerable<TelemetryDto> History(
@@ -117,61 +309,100 @@ connection.stream("History", "r7", new Date(Date.now() - 3600_000)).subscribe({
 });
 ```
 
-Отмена со стороны клиента (`subscription.dispose()`) отменяет `ct` на сервере.
+**Что заметить:**
 
-### Client-to-server streaming: поток команд джойстика
+- **`[EnumeratorCancellation]`** связывает отмену со стороны клиента с `ct` на сервере. Клиент вызвал `subscription.dispose()` (оператор закрыл график) — `ct` отменяется, чтение из базы прекращается. Без атрибута сервер дочитал бы час телеметрии впустую.
+- **Поток вместо одного большого ответа.** Час телеметрии r7 при 5 Гц — 18 000 точек; одним сообщением это мегабайты и долгое ожидание. Потоком — график начинает рисоваться сразу.
+- `repo` здесь — репозиторий истории в Dashboard (внедряется в конструктор hub'а). Права на чтение истории — та же проверка, что и при подписке (урок 16).
+
+### Шаг 4. Client-to-server streaming: джойстик → gRPC bidi
 
 ```csharp
-public async Task Teleop(string robotId, IAsyncEnumerable<TeleopInput> inputs)
+public sealed class FleetHub(
+    ILogger<FleetHub> log,
+    IRobotDirectory robots,
+    RobotService.RobotServiceClient grpcClient) : Hub<IFleetClient>
 {
-    // проверка прав — урок 16
-    using var call = grpcClient.Teleop(cancellationToken: Context.ConnectionAborted);
-    ulong seq = 0;
-    var acks = Task.Run(async () =>
+    // ... OnConnectedAsync, SubscribeRobot из урока 14
+
+    public async Task Teleop(string robotId, IAsyncEnumerable<TeleopInput> inputs)
     {
-        await foreach (var ack in call.ResponseStream.ReadAllAsync(Context.ConnectionAborted))
-            if (!ack.Applied) await Clients.Caller.Alert($"Команда {ack.Seq} не применена: {ack.Reason}");
-    });
+        // проверка прав — урок 16
+        using var call = grpcClient.Teleop(cancellationToken: Context.ConnectionAborted);
+        ulong seq = 0;
+        var acks = Task.Run(async () =>
+        {
+            await foreach (var ack in call.ResponseStream.ReadAllAsync(Context.ConnectionAborted))
+                if (!ack.Applied) await Clients.Caller.Alert($"Команда {ack.Seq} не применена: {ack.Reason}");
+        });
 
-    await foreach (var i in inputs)
-        await call.RequestStream.WriteAsync(new TeleopCommand { RobotId = robotId, Left = i.L, Right = i.R, Seq = ++seq });
+        await foreach (var i in inputs)
+            await call.RequestStream.WriteAsync(new TeleopCommand { RobotId = robotId, Left = i.L, Right = i.R, Seq = ++seq });
 
-    await call.RequestStream.CompleteAsync();
-    await acks;
+        await call.RequestStream.CompleteAsync();
+        await acks;
+    }
 }
+
+public sealed record TeleopInput(int L, int R);
 ```
 
 ```ts
 const subject = new signalR.Subject<{ l: number; r: number }>();
 connection.send("Teleop", "r7", subject);
-joystick.onChange((l, r) => subject.next({ l, r }));
-stopButton.onclick = () => subject.complete();
+
+// джойстик даёт события чаще, чем нужно роботу: шлём не чаще 20 раз в секунду
+let last = { l: 0, r: 0 };
+joystick.onChange((l, r) => (last = { l, r }));
+const tick = setInterval(() => subject.next(last), 50);   // 20 Гц
+
+stopButton.onclick = () => { clearInterval(tick); subject.next({ l: 0, r: 0 }); subject.complete(); };
 ```
 
-Мост браузер → SignalR → gRPC bidi → робот: браузер не умеет gRPC bidi (урок 9), SignalR закрывает этот разрыв.
+**Что заметить:**
 
-### Client results: подтверждение оператором
+- **Исправление относительно исходного урока:** `grpcClient` в исходнике нигде не был объявлен. gRPC-клиент внедряется в конструктор hub'а — он зарегистрирован через `AddGrpcClient<RobotService.RobotServiceClient>` (урок 3), это typed client поверх той же фабрики, что и в [[Resilient HTTP Communication в .NET — курс/05 — IHttpClientFactory глубоко|уроке 5 курса Resilient HTTP]].
+- **Два направления одновременно.** Основной цикл пишет команды к роботу; отдельная задача `acks` читает подтверждения и сообщает оператору об отказах (например, `ESTOP`). Это full-duplex из урока 6.
+- **`Context.ConnectionAborted`** — главный предохранитель. Закрылась вкладка, пропал Wi-Fi у оператора — токен отменяется, gRPC-вызов обрывается, `Fleet.Api` в `finally` останавливает моторы, а watchdog на роботе остановит его, даже если до сервера ничего не дошло.
+- **Частота команд.** Событие `onChange` джойстика может приходить 60+ раз в секунду; роботу хватает 20 Гц. Клиент шлёт последнее положение ручки по таймеру — тот же троттлинг, что в мосте, только на стороне браузера. Кнопка «Стоп» сначала отправляет нулевую команду, потом закрывает поток.
+- **Пока идёт `Teleop`, другие вызовы этого клиента ждут** (если `MaximumParallelInvocationsPerClient = 1`, урок 14). Это ожидаемо, но учитывай в UX: во время ручного управления подписки с той же вкладки не сработают. Решение — отдельное соединение для телеуправления или `MaximumParallelInvocationsPerClient = 2`.
+
+### Шаг 5. Client results: подтверждение оператором
 
 ```csharp
 public interface IFleetClient
 {
     Task Telemetry(TelemetryDto t);
+    Task RobotStatusChanged(string robotId, string status);
     Task Alert(string message);
-    Task<bool> ConfirmAction(string question);   // client result
+    Task<bool> ConfirmAction(string question, CancellationToken ct);   // client result; ct не уходит клиенту ⚠️
 }
 
 // где-то в сервисе миссий
-var ok = await hub.Clients.Client(operatorConnectionId)
-    .ConfirmAction($"Отправить r7 в зону B?");   // ждёт ответа клиента
+using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+bool ok;
+try
+{
+    ok = await hub.Clients.Client(operatorConnectionId)
+        .ConfirmAction("Отправить r7 в зону B?", cts.Token);   // ждёт ответа клиента
+}
+catch (OperationCanceledException)
+{
+    ok = false;   // оператор не ответил за 15 с — считаем отказом
+}
 ```
 
 ```ts
 connection.on("ConfirmAction", async (q: string) => window.confirm(q));
 ```
 
-Ограничения: только к **одному** клиенту (`Client(id)`, не группе); вызов из метода hub'а требует `MaximumParallelInvocationsPerClient > 1`; нужен таймаут через `CancellationToken`.
+**Что заметить:**
 
-### .NET-клиент hub'а (тест/бот/консоль оператора)
+- **Таймаут обязателен.** Исходный урок только упоминал его; здесь он явный: 15 секунд, после чего молчание считается отказом. ⚠️ Поддержку `CancellationToken` в strongly typed методах client results сверь со своей версией ASP.NET Core (появилась в .NET 8); на .NET 7 используй `ISingleClientProxy.InvokeAsync<T>(..., cancellationToken)`.
+- **`window.confirm`** блокирует вкладку — в реальном дашборде будет свой модальный диалог, возвращающий `Promise<boolean>`.
+- **Только `Client(id)`.** Сервису миссий нужно знать ConnectionId дежурного оператора — значит, где-то хранится соответствие «оператор → соединение» (раздел 3: учёт ведёшь сам).
+
+### Шаг 6. .NET-клиент hub'а: smoke-тест, бот, консоль оператора
 
 ```csharp
 var connection = new HubConnectionBuilder()
@@ -190,9 +421,13 @@ await foreach (var t in connection.StreamAsync<TelemetryDto>("History", "r7", Da
     Console.WriteLine(t);
 ```
 
-`InvokeAsync` — ждёт результат/исключение; `SendAsync` — отправил и не ждёт ответа сервера.
+**Что заметить:**
 
-### Hub filter — логирование/аудит
+- **`InvokeAsync` против `SendAsync`.** `InvokeAsync` ждёт результата или исключения от сервера (нужно для `SubscribeRobot`: узнать, что подписка удалась). `SendAsync` — отправил и не ждёт ответа сервера.
+- **Повторная подписка в `Reconnected`.** Переподключение даёт новый ConnectionId, и членство в группах теряется (урок 14). Без этой строки после первого разрыва консоль молча перестанет получать телеметрию.
+- **`AccessTokenProvider`** пока можно не настраивать — аутентификация появится в уроке 16. Там же этот клиент пригодится, чтобы проверить backplane между двумя экземплярами Dashboard.
+
+### Шаг 7. Hub filter — аудит
 
 ```csharp
 public sealed class AuditHubFilter(ILogger<AuditHubFilter> log) : IHubFilter
@@ -207,49 +442,146 @@ public sealed class AuditHubFilter(ILogger<AuditHubFilter> log) : IHubFilter
 // builder.Services.AddSignalR(o => o.AddFilter<AuditHubFilter>());
 ```
 
+**Что заметить:** фильтр видит каждый вызов метода hub'а — кто, какой метод, с какими аргументами (`ctx.HubMethodArguments`). Для Fleet это журнал «кто брал r7 на ручное управление и когда». Это то же «одно место для сквозной логики», что interceptor в gRPC (урок 8): логирование, метрики и аудит не размазываются по методам hub'а.
+
 ## Грабли
 
 > [!warning] `Clients.Caller` в `IHubContext`
-> Его там нет — вне hub'а нет «вызывающего». Нужно хранить ConnectionId/UserId и адресовать явно.
+> **Симптом:** код из hub'а перенесли в фоновый сервис, и он не компилируется. **Почему:** вне вызова клиента нет «вызывающего» — у `IHubContext` нет `Caller` и `Context`. **Что делать:** хранить ConnectionId или UserId (например, при подписке) и адресовать явно: `Clients.Client(id)` или `Clients.User(userId)`.
 
 > [!warning] Ожидание доставки от `SendAsync`
-> `await Clients.Group(...).Telemetry(...)` не означает, что клиент получил сообщение. Это at-most-once.
+> **Симптом:** «мы же сделали `await` — значит, оператор получил тревогу». **Почему:** `await Clients.Group(...).Telemetry(...)` завершается после записи в буферы соединений; при разрыве сообщение пропадёт. Это at-most-once. **Что делать:** важные события дублировать в постоянное хранилище, а клиент после переподключения дочитывает состояние по REST (snapshot + updates).
 
 > [!warning] Группы в памяти при нескольких серверах
-> Без backplane `Clients.Group` на сервере A не достанет соединения на сервере B (урок 16).
+> **Симптом:** после масштабирования Dashboard до двух экземпляров часть операторов перестала получать тревоги. **Почему:** без backplane `Clients.Group` на сервере A не достаёт соединения на сервере B. **Что делать:** backplane или Azure SignalR Service (урок 16), либо источник событий на каждом сервере.
 
 > [!warning] Client results без таймаута
-> Клиент закрыл вкладку — сервер ждёт вечно. Всегда `CancellationToken` с таймаутом.
+> **Симптом:** сервис миссий «завис» после того, как оператор закрыл вкладку. **Почему:** сервер ждёт ответа клиента, которого больше нет. **Что делать:** всегда `CancellationToken` с таймаутом (шаг 5) и понятное поведение по истечении (отказ, эскалация старшему смены).
 
-> [!warning] Блокирующий `await` долгой операции в `Teleop`-методе
-> Пока метод выполняется, другие вызовы этого клиента ждут (если parallel invocations = 1). Для стримов — это ожидаемо, учитывайте в UX.
+> [!warning] Долгий `Teleop` блокирует остальные вызовы клиента
+> **Симптом:** во время ручного управления оператор не может подписаться на другого робота — кнопка «молчит». **Почему:** при `MaximumParallelInvocationsPerClient = 1` вызовы одного клиента выполняются по очереди, а метод с входящим потоком длится, пока поток открыт. **Что делать:** для стримов это ожидаемо — учитывай в UX, выделяй отдельное соединение для телеуправления или поднимай лимит до 2.
+
+> [!warning] Мост без троттлинга
+> **Симптом:** браузеры операторов грузят процессор на 100 %, вкладки «тормозят», сеть диспетчерской забита. **Почему:** мост пересылает каждое сообщение 5 Гц каждому подписчику — 25 000 сообщений в секунду (раздел 5). **Что делать:** последнее значение на робота раз в секунду, снимок флота для общей карты, тревоги — сразу.
+
+> [!warning] Троттлинг съел тревогу
+> **Симптом:** робот сообщил о E-Stop, а оператор увидел только обычную телеметрию через секунду. **Почему:** тревога попала в тот же словарь «последнее значение» и была перезаписана следующим сообщением. **Что делать:** тревоги и смена статусов идут отдельным путём, мимо троттлинга.
 
 > [!tip] .NET-аналогия
 > `IHubContext` ≈ `IHttpClientFactory` наоборот: доступ к «исходящим» клиентам из любого сервиса. Streaming hub-методы ≈ `IAsyncEnumerable` в Minimal API, client results ≈ RPC «сервер → клиент» с `TaskCompletionSource`.
 
 ## 💡 Архитектор-угол
 
-- Мост «внутренний стрим (gRPC/Kafka) → SignalR» — типовой паттерн real-time UI. Решения: где троттлинг, один мост или по мосту на экземпляр, как клиент догоняет пропущенное (snapshot по REST).
-- Группы проектируйте как **темы подписки** (`robot:{id}`, `site:{id}`, `alerts`), а не как роли. Права — при подписке.
-- Client results удобны, но делают сервер зависимым от ответа браузера. Для бизнес-подтверждений чаще надёжнее команда «ждёт подтверждения» + REST-эндпоинт подтверждения.
+- **Мост «внутренний стрим (gRPC/Kafka) → SignalR» — типовой паттерн real-time UI.** Решения, которые архитектор принимает явно: где троттлинг и с какой частотой; один мост или по мосту на экземпляр; как клиент догоняет пропущенное (snapshot по REST). Внутренние события можно брать и из брокера, а не из gRPC-стрима — см. [[Event-Driven Architecture и брокеры — курс/00 — Оглавление|курс EDA]]: мост читает топик и раздаёт по группам.
+- **Группы проектируй как темы подписки** (`robot:{id}`, `site:{id}`, `alerts`, `fleet-map`), а не как роли. Права проверяются при подписке.
+- **Частота доставки — требование, а не деталь.** «Карта обновляется раз в секунду, тревога — за 500 мс» — это quality-сценарий, который определяет троттлинг и нагрузку. Его стоит записать рядом с ADR протоколов (урок 17).
+- **Client results удобны, но делают сервер зависимым от ответа браузера.** Для бизнес-подтверждений чаще надёжнее команда «ждёт подтверждения» + REST-эндпоинт подтверждения.
 
 ## Самопроверка
 
-> [!question]- Как отправить сообщение всем вкладкам одного пользователя?
-> `Clients.User(userId)` — по `UserIdentifier` (claim `NameIdentifier` или свой `IUserIdProvider`).
+> [!question]- Как отправить сообщение всем вкладкам и устройствам одного оператора?
+> `Clients.User(userId)` — по `UserIdentifier` (claim `NameIdentifier` или свой `IUserIdProvider`, урок 16). `Clients.Client(id)` достанет только одно соединение.
 
 > [!question]- Почему в мосте используется `IHubContext`, а не `FleetHub`?
-> Hub transient и существует только во время вызова клиента; фоновый сервис отправляет через `IHubContext`.
+> Hub создаётся на каждый вызов клиента и живёт только во время вызова. Фоновый сервис отправляет сообщения постоянно, без вызовов, — через singleton `IHubContext`.
 
 > [!question]- Что проверяет SignalR при `Groups.AddToGroupAsync`?
-> Ничего, кроме существования соединения. Авторизацию подписки делает ваш код.
+> Ничего, кроме существования соединения. Право видеть робота проверяет твой код в методе подписки до добавления в группу.
+
+> [!question]- 100 роботов шлют 5 Гц, 50 операторов смотрят всю карту. Сколько сообщений в секунду без троттлинга и как уменьшить?
+> 100 × 5 × 50 = 25 000. Троттлинг до 1 Гц даёт 5 000, снимок флота одним сообщением в секунду — 50, подписка только на своих роботов — сотни. Тревоги при этом идут без троттлинга.
 
 > [!question]- Как браузер может управлять роботом через gRPC bidi, если gRPC-Web bidi не умеет?
-> Через SignalR client-to-server streaming в Dashboard, который проксирует в gRPC bidi к `Fleet.Api`.
+> Через SignalR client-to-server streaming в Dashboard: hub читает поток команд и проксирует его в gRPC bidi `Teleop` к `Fleet.Api`.
+
+> [!question]- Что остановит робота, если у оператора пропал Wi-Fi посреди телеуправления?
+> `Context.ConnectionAborted` отменяет gRPC-вызов, сервер `Fleet.Api` в `finally` останавливает моторы; независимо от этого watchdog на роботе останавливает его, если команды не приходят N мс.
+
+> [!question]- Почему у client results обязательно должен быть таймаут и чем их можно заменить?
+> Клиент может закрыть вкладку или не ответить — без таймаута сервер ждёт вечно. Для подтверждений, которые могут ждать долго, надёжнее состояние «ждёт подтверждения» в БД и REST-эндпоинт.
+
+> [!question]- Чем `InvokeAsync` отличается от `SendAsync` в .NET-клиенте и почему после `Reconnected` нужно повторить подписку?
+> `InvokeAsync` ждёт результата или ошибки сервера, `SendAsync` — нет. Переподключение создаёт новый ConnectionId, членство в группах теряется, поэтому подписку надо повторить.
 
 ## Задание
 
-- [ ] `TelemetryBridge` с троттлингом 1 Гц на робота, группы `robot:{id}` и `all-robots`.
-- [ ] `History` как server-to-client stream + график в браузере.
-- [ ] `Teleop` через SignalR client-to-server stream → gRPC bidi (из урока 6).
-- [ ] .NET-консоль-клиент hub'а для smoke-теста; `ConfirmAction` с таймаутом 15 с.
+> [!info] Перед началом
+> Задания продолжают Fleet: `Fleet.Api` с `WatchTelemetry` (урок 4) и `Teleop` (урок 6), `Fleet.Dashboard` с `FleetHub` (урок 14), `Fleet.Robot.Sim` для нескольких роботов. Запусти симулятор хотя бы на 10 роботов, чтобы троттлинг было видно. Заметки — в `lab/15-signalr-streaming.md`.
+
+- [ ] **1.** `TelemetryBridge` с троттлингом 1 Гц на робота, группы `robot:{id}`, `all-robots` и снимок флота для общей карты.
+
+> [!info] Как делать задание 1
+> **Зачем.** Мост — сердце дашборда. Без троттлинга он работает на демо с тремя роботами и разваливается на реальном флоте. Здесь ты своими глазами увидишь разницу в числе сообщений.
+>
+> **Как это выглядит на реальных проектах.** Мост — отдельный `BackgroundService` (или отдельный процесс) с двумя метриками: «сообщений получено из стрима» и «сообщений отправлено клиентам». Частота доставки записана в требованиях. Тревоги идут отдельным путём.
+>
+> **Как делать.**
+> 1. Возьми базовый мост из шага 1, запусти симулятор на 10 роботов, открой дашборд и посчитай сообщения в DevTools (Network → WS → Messages) за 10 секунд.
+> 2. Перепиши мост по шагу 2: словарь «последнее значение», `PeriodicTimer` на 1 с, тревоги мимо словаря.
+> 3. Добавь в `IFleetClient` метод `FleetSnapshot(IReadOnlyList<TelemetryDto> robots)` и раз в 2 секунды отправляй его в группу `fleet-map`.
+> 4. Исправь заряд: храни уровень на робота (`BatteryLevels`), а не пересылай дельту.
+> 5. Снова посчитай сообщения за 10 секунд и запиши в заметку «до/после».
+>
+> **Начало для снимка:**
+>
+> ```csharp
+> // в PushLoopAsync, раз в 2 тика:
+> var snapshot = _map.Values.ToList();          // _map — отдельный словарь «последнее значение» для карты, без TryRemove
+> await hub.Clients.Group("fleet-map").FleetSnapshot(snapshot);
+> ```
+>
+> **Готово, когда:** при 10 роботах на 5 Гц один оператор, подписанный на одного робота, получает около 1 сообщения `Telemetry` в секунду; карта получает снимок раз в 2 секунды; симулированный `Fault` приходит в `all-robots` сразу, без ожидания таймера; заряд на экране меняется плавно, а не прыгает около нуля; в заметке есть числа «до/после».
+>
+> **Время:** 1–1,5 ч.
+
+- [ ] **2.** `History` как server-to-client stream + график в браузере.
+
+> [!info] Как делать задание 2
+> **Зачем.** Показать, что SignalR умеет отдавать большие объёмы потоком, а отмена со стороны клиента реально останавливает работу на сервере.
+>
+> **Как это выглядит на реальных проектах.** История — это поток из хранилища телеметрии с ограничением по времени (не больше часа-суток за один запрос) и проверкой прав. Отмену проверяют тестом или логами: «клиент ушёл — запрос к базе прекратился».
+>
+> **Как делать.**
+> 1. Сделай простое хранилище истории (в лабе можно таблицу в PostgreSQL или список в памяти, который наполняет мост).
+> 2. Добавь в hub метод `History` из шага 3 с `[EnumeratorCancellation]`.
+> 3. В браузере подпишись через `connection.stream(...)`, рисуй точки на графике по мере прихода.
+> 4. Добавь кнопку «Закрыть график», которая вызывает `subscription.dispose()`, и логируй на сервере момент отмены.
+>
+> **Готово, когда:** график начинает рисоваться до того, как пришли все точки; после «Закрыть график» в логе сервера видна отмена, и чтение прекращается; запрос истории больше часа отклоняется понятной `HubException`.
+>
+> **Время:** 45–60 мин.
+
+- [ ] **3.** `Teleop` через SignalR client-to-server stream → gRPC bidi (из урока 6), с проверкой остановки при обрыве.
+
+> [!info] Как делать задание 3
+> **Зачем.** Это главный сценарий, ради которого SignalR появился в Fleet: браузер не умеет gRPC bidi (урок 9), а телеуправление нужно. И это сценарий, где ошибка опасна — поэтому проверяем не только «едет», но и «останавливается».
+>
+> **Как это выглядит на реальных проектах.** Телеуправление проходит ревью безопасности: что будет при обрыве на каждом звене (браузер → Dashboard → `Fleet.Api` → робот). Для каждого звена есть ответ «кто остановит моторы».
+>
+> **Как делать.**
+> 1. Внедри gRPC-клиент в `FleetHub` и реализуй `Teleop` по шагу 4.
+> 2. В браузере сделай джойстик (можно два слайдера) с отправкой 20 раз в секунду и кнопку «Стоп».
+> 3. Проверь отказы: включи в симуляторе E-Stop — оператор должен увидеть `Alert` «команда не применена: ESTOP».
+> 4. Проверь обрыв: во время управления закрой вкладку браузера. В логах `Fleet.Api` должно быть «Teleop stream closed → motors stopped».
+> 5. Запиши в заметку таблицу «звено → что происходит при обрыве → кто останавливает робота».
+>
+> **Готово, когда:** робот в симуляторе едет по командам джойстика; при E-Stop оператор получает сообщение; закрытие вкладки за ≤ 1 с приводит к остановке моторов в симуляторе; в заметке есть таблица по всем звеньям.
+>
+> **Время:** 1–1,5 ч.
+
+- [ ] **4.** .NET-консоль-клиент hub'а для smoke-теста и `ConfirmAction` с таймаутом 15 с.
+
+> [!info] Как делать задание 4
+> **Зачем.** Smoke-тест из консоли проверяет, что дашборд работает, без браузера — его можно запускать в CI после деплоя. А `ConfirmAction` с таймаутом учит не оставлять сервер ждать вечно.
+>
+> **Как это выглядит на реальных проектах.** Маленькая консольная утилита в `tools/` подключается к hub'у, подписывается на тестового робота, ждёт N сообщений и завершается с кодом 0 или 1. Её запускает pipeline после выката.
+>
+> **Как делать.**
+> 1. Создай `tools/Fleet.HubSmoke` по шагу 6: подключиться, подписаться на r7, дождаться 5 сообщений `Telemetry` за 10 секунд, выйти с кодом 0; иначе — код 1.
+> 2. Добавь повторную подписку в `Reconnected` и проверь: перезапусти Dashboard во время работы утилиты.
+> 3. Добавь `ConfirmAction` по шагу 5 (strongly typed, таймаут 15 с) и эндпоинт в Dashboard, который его вызывает.
+> 4. Проверь три исхода: оператор нажал «Да», «Нет», и закрыл вкладку — сервер должен получить `false` через 15 секунд.
+>
+> **Готово, когда:** утилита возвращает 0 при работающем дашборде и 1 при остановленном мосте; после перезапуска Dashboard утилита продолжает получать телеметрию; `ConfirmAction` корректно отрабатывает все три исхода, в том числе таймаут.
+>
+> **Время:** 45–60 мин.
