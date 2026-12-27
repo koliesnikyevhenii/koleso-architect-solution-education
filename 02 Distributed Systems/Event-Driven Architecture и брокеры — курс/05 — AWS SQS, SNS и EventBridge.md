@@ -3,53 +3,157 @@
 # Урок 5 — AWS SQS, SNS и EventBridge
 
 > [!summary] Коротко
-> В AWS нет одного «брокера» — есть кубики. **SQS** — очередь (standard: at-least-once, без порядка, почти без лимитов; FIFO: порядок по `MessageGroupId` + дедупликация 5 минут). **SNS** — pub/sub fan-out с фильтрацией подписок. **EventBridge** — шина событий с правилами по содержимому, archive/replay, schema registry, **Pipes** (source → filter → enrich → target) и Scheduler. Классика: **SNS → SQS fan-out** для своих сервисов, **EventBridge** — для маршрутизации между доменами, аккаунтами и SaaS. Для Kafka-нагрузки — Amazon MSK, для RabbitMQ — Amazon MQ.
+> В уроке 4 мы собрали потоки Shop на Azure Service Bus — одном брокере, который умеет и очереди, и pub/sub, и DLQ. В AWS так не получится: там **нет одного брокера**, есть набор кубиков, и архитектор собирает из них нужную схему.
+>
+> Три главных кубика:
+> 1. **SQS** — очередь. Сообщение лежит, пока его не заберут и не удалят. Есть два вида: **standard** (почти без лимитов, но возможны дубли и нет порядка) и **FIFO** (строгий порядок внутри группы и защита от повторной отправки в течение 5 минут).
+> 2. **SNS** — рассылка (pub/sub): одно сообщение копируется всем подписчикам, при желании с фильтром.
+> 3. **EventBridge** — «умная шина событий»: правила маршрутизации по любому полю события, архив и повторное проигрывание (replay), реестр схем, **Pipes** (источник → фильтр → обогащение → получатель) и **Scheduler** (отложенные задачи).
+>
+> Классический рецепт: **внутри одного домена — SNS → SQS** (рассылка с буфером на каждого подписчика), **между доменами и аккаунтами — EventBridge**, **потоки и аналитика — Kinesis или Amazon MSK** (управляемая Kafka). Если нужен именно RabbitMQ — есть Amazon MQ.
 
 ## Цель
 
-Уметь собрать event-driven архитектуру из сервисов AWS (основное облако работодателя и израильского рынка), знать их гарантии и лимиты и не перепутать, где очередь, где шина, а где лог.
+После урока ты сможешь:
+
+1. Объяснить разницу между очередью (SQS), рассылкой (SNS) и шиной событий (EventBridge) на примере Shop и не перепутать, что из них где.
+2. Выбрать между SQS standard и FIFO и объяснить, что на самом деле значит «exactly-once» у FIFO.
+3. Собрать fan-out SNS → SQS с фильтром и DLQ и написать надёжный consumer SQS на .NET.
+4. Публиковать события в EventBridge, не теряя их при частичном отказе `PutEvents`.
+5. Отложить действие на сутки без своей таблицы таймеров.
+6. Нарисовать AWS-вариант EventLab и сравнить его с Azure-вариантом из урока 4.
+
+## Где мы в курсе и зачем этот урок
+
+Что уже есть:
+
+- **Урок 1** разделил сообщения Shop на команды, события и запросы. Мы знаем, что `OrderSubmitted` — событие (факт, подписчиков сколько угодно), а «отправь письмо» — команда (у неё один исполнитель).
+- **Урок 2** показал RabbitMQ: exchange, очереди, prefetch, подтверждения.
+- **Урок 3** — Kafka: лог, партиции, consumer groups, replay для команды Loyalty.
+- **Урок 4** — Azure Service Bus: topic `orders` с подписками `fraud-check`, `shipping` (с sessions) и `analytics`, встроенная DLQ, peek-lock.
+
+А теперь новость. Компания запускает Shop для второго бренда, и этот бренд разворачивают в **AWS**: там уже есть аккаунт команды аналитики и договорённости с облаком. Те же потоки — заказ оформлен → проверка на мошенничество → доставка → аналитика — надо собрать из AWS-сервисов. И сразу выясняется, что «просто взять брокер, как Service Bus» нельзя: в AWS очередь, рассылка и шина — **разные сервисы с разными гарантиями**. Этот урок учит их различать и комбинировать.
+
+Что будет дальше с результатом урока:
+
+| Результат урока | Где используется |
+|---|---|
+| Понимание visibility timeout и повторной доставки SQS | Урок 6 — delivery semantics: почему consumer должен быть идемпотентным |
+| FIFO-очередь `shipping.fifo` с `MessageGroupId = orderId` | Урок 7 — порядок по ключу во всех брокерах |
+| DLQ + redrive policy | Урок 11 — DLQ, poison messages и replay |
+| Конверт SNS и атрибуты сообщений | Урок 8 — контракты и эволюция схем; урок 9 — описание в AsyncAPI |
+| `TraceHeader` / traceparent в событиях | Урок 13 — observability событий |
+| Карта «AWS vs Azure vs self-hosted» | Урок 14 — выбор брокера и ADR |
 
 ## Термины
 
-- **Visibility timeout** — аналог lock: сообщение скрыто после `ReceiveMessage` (по умолчанию 30 с, максимум 12 ч).
-- **Long polling** — `WaitTimeSeconds` до 20 с: меньше пустых ответов и денег.
-- **Redrive policy / `maxReceiveCount`** — после N получений без удаления → DLQ; **DLQ redrive** — вернуть сообщения обратно.
-- **MessageGroupId / MessageDeduplicationId** — ключ порядка / ключ дедупликации в FIFO.
-- **Content-based deduplication** — дедуп по SHA-256 тела.
-- **SNS subscription filter policy** — фильтр по атрибутам или телу сообщения.
-- **Event bus / rule / event pattern / target** — шина EventBridge / правило / JSON-шаблон совпадения / куда доставить.
-- **Archive & replay** — хранение событий шины и повторная доставка.
-- **EventBridge Pipes** — точка-точка интеграция из источника (SQS, Kinesis, DynamoDB Streams, MSK…) с фильтрацией и обогащением.
+Каждый термин — с примером из AWS-ветки Shop.
+
+- **SQS queue (очередь)** — место, где сообщение ждёт, пока его не заберёт обработчик. Пример: очередь `analytics`, из которой воркер аналитики забирает события о заказах.
+- **Visibility timeout (тайм-аут невидимости)** — когда воркер забрал сообщение (`ReceiveMessage`), SQS **не удаляет** его, а прячет на время тайм-аута (по умолчанию 30 с, максимум 12 ч). Если воркер успел обработать и вызвал `DeleteMessage` — сообщение исчезает. Не успел или упал — сообщение снова становится видимым, и его заберёт кто-то другой. Это аналог `LockDuration` у Service Bus.
+- **Long polling (длинный опрос)** — `WaitTimeSeconds` до 20 с: если очередь пустая, SQS держит запрос открытым и отвечает, как только что-то появится. Без этого воркер получает пустые ответы и платит за каждый запрос.
+- **Redrive policy / `maxReceiveCount`** — правило «после N получений без удаления — переложить в DLQ». Пример: `maxReceiveCount = 3` для `analytics` — битое событие после трёх неудачных попыток уйдёт в `analytics-dlq`, а не будет крутиться вечно. **DLQ redrive** — обратная операция: вернуть сообщения из DLQ в рабочую очередь, когда ошибку исправили.
+- **MessageGroupId** — ключ порядка в FIFO-очереди. Сообщения с одним `MessageGroupId` (например, один `orderId`) обрабатываются строго по очереди; с разными — параллельно.
+- **MessageDeduplicationId** — ключ защиты от повторной отправки в FIFO: второе сообщение с тем же ключом в течение 5 минут SQS молча отбросит.
+- **Content-based deduplication** — вместо явного ключа SQS считает SHA-256 от тела сообщения: одинаковое тело = дубль.
+- **SNS topic (тема)** — «рупор»: публикуешь одно сообщение, SNS копирует его всем подписчикам (очередям SQS, Lambda, HTTP-адресам, e-mail).
+- **Subscription filter policy (фильтр подписки)** — условие, какие сообщения подписчик хочет получать. Пример: аналитике нужны только заказы в EUR и USD.
+- **Raw message delivery** — режим, в котором SNS кладёт в SQS **само сообщение**, а не обёртку SNS вокруг него.
+- **Event bus / rule / event pattern / target** — шина EventBridge / правило / JSON-шаблон, с которым сравнивается событие / куда доставить совпавшее событие. Пример: правило «заказы дороже 1 000 → в очередь `fraud-check`».
+- **Archive & replay** — EventBridge сохраняет события шины (например, на 30 дней) и умеет доставить их заново. Пример: правило `fraud-check` было сломано вчера — проигрываем вчерашние события.
+- **EventBridge Pipes** — готовая «труба» из источника, который надо опрашивать (SQS, Kinesis, DynamoDB Streams, MSK), через фильтр и шаг обогащения в получателя. Заменяет самописную Lambda-«клейку».
+- **EventBridge Scheduler** — сервис отложенных и периодических задач: «через 24 часа после оформления заказа напомнить об отзыве».
+- **Amazon MSK / Amazon MQ** — управляемые Kafka и RabbitMQ/ActiveMQ, если нужен именно этот брокер, а не AWS-примитивы.
 
 ## Теория
 
-### Карта сервисов
+### 1. Почему в AWS «нет брокера»
+
+В уроке 4 у нас был один Service Bus namespace: в нём topic `orders`, подписки, DLQ, sessions, дедупликация. Одна консоль, один SDK, один счёт.
+
+В AWS эти же возможности разнесены по разным сервисам:
+
+- **хранить сообщение, пока его не обработали** — умеет SQS;
+- **копировать сообщение многим** — умеет SNS (но не хранит: если подписчик недоступен, SNS только повторяет попытки по своей политике);
+- **маршрутизировать по содержимому, хранить архив, переигрывать** — умеет EventBridge;
+- **держать лог событий для replay и аналитики** — Kinesis или MSK.
+
+Почему так? Философия AWS — **маленькие управляемые примитивы**, у каждого одна задача и свои лимиты, а архитектура — это их композиция. Плюс: каждый кубик почти бесконечно масштабируется и стоит копейки при малой нагрузке. Минус: гарантии системы — это **сумма гарантий кубиков**, и архитектор обязан знать каждую.
+
+### 2. Аналогия: почта, рупор и диспетчерская
+
+Представь логистику Shop как городскую службу:
+
+| В жизни | В AWS | Что делает |
+|---|---|---|
+| Пункт выдачи посылок: посылка лежит, пока её не забрали; если получатель не расписался — её вернут на полку | **SQS** | Хранит и выдаёт по одному получателю |
+| Громкоговоритель на площади: объявление слышат все, кто стоит рядом, но записи нет | **SNS** | Копирует сообщение всем подписчикам сразу |
+| Диспетчерская с журналом: читает каждую заявку, по правилам решает, кому её передать, хранит журнал и может «прокрутить» вчерашние заявки | **EventBridge** | Маршрутизирует по содержимому, архивирует, переигрывает |
+
+Отсюда сразу видно, почему **SNS без SQS — плохая идея для сервисов**: громкоговоритель не ждёт, пока ты вернёшься с обеда. Если сервис аналитики перезапускается в момент публикации, SNS повторит доставку несколько раз и сдастся. А если между SNS и сервисом стоит SQS-очередь, объявление «записано на полку» и дождётся сервиса.
+
+### 3. История одного заказа в AWS-ветке Shop
+
+Пройдём путь события `OrderSubmitted` (имя — из [[DDD и модульный монолит — курс/07 — Контракты модулей и интеграция|урока 7 курса DDD]]) и посмотрим, какой кубик где работает.
 
 ```mermaid
 flowchart LR
-    OA[Orders.Api] -->|PutEvents| EB{{EventBridge<br/>bus: eventlab}}
-    EB -->|rule: detail-type=OrderPlaced,<br/>detail.total > 1000| FR[SQS fraud-check]
-    EB -->|rule: source=eventlab.orders| SN((SNS orders))
-    SN --> Q1[SQS shipping.fifo?]
-    SN --> Q2[SQS analytics]
-    EB -->|archive| AR[(Archive 30d)]
-    Q2 --> DLQ[SQS analytics-dlq]
-    K[Kinesis / DynamoDB Stream] --> P[Pipe: filter → Lambda enrich] --> EB
+    OA[Orders.Api + Relay] -->|PutEvents| EB{{EventBridge<br/>bus: eventlab}}
+    EB -->|rule: detail-type=OrderSubmitted,<br/>detail.total > 1000| FR[SQS fraud-check]
+    EB -->|rule: source=shop.orders| SN((SNS orders))
+    SN -->|filter: currency EUR, USD| Q2[SQS analytics]
+    SN --> Q3[SQS notifications]
+    Q2 -->|maxReceiveCount=3| DLQ[SQS analytics-dlq]
+    EB -->|archive 30d| AR[(Archive)]
+    OA -->|SendMessage, MessageGroupId=orderId| SF[SQS shipping.fifo]
+    K[DynamoDB Stream / Kinesis] --> P[Pipe: filter → Lambda enrich] --> EB
 ```
 
-### SQS standard vs FIFO (лимиты — проверены 2026-12-18)
+**① Заказ сохранён — событие уходит в EventBridge.** Orders.Api пишет заказ и запись outbox в одной транзакции (урок 6 подробно), relay публикует событие в шину `eventlab` вызовом `PutEvents`. Почему в шину, а не сразу в SNS? Потому что событие интересно **разным доменам** — антифроду, доставке, аналитике другого аккаунта, — а EventBridge умеет маршрутизировать по любому полю и между аккаунтами.
+
+**② Дорогие заказы — на проверку.** Правило с шаблоном `detail.total > 1000` отправляет копию в очередь `fraud-check`. Остальные заказы туда не попадают — антифрод не тратит ресурсы.
+
+**③ Рассылка внутри домена.** Второе правило передаёт все события заказов в SNS-тему `orders`, а она копирует их в очереди `analytics` и `notifications`. Почему тут SNS, а не ещё пара правил EventBridge? SNS быстрее, дешевле на большом потоке и проще, когда подписчики — свои сервисы в одном аккаунте.
+
+**④ Каждый подписчик читает свою очередь в своём темпе.** Аналитика может отстать на 10 минут в Чёрную пятницу (250 заказов в секунду × ~6 событий за жизнь заказа ≈ 1 500 событий в секунду) — ничего страшного, события лежат в её очереди до 14 дней.
+
+**⑤ Битое событие не блокирует остальные.** Если аналитика трижды не смогла обработать событие, оно уходит в `analytics-dlq`. Остальные события идут дальше.
+
+**⑥ Доставке важен порядок.** «Заказ подтверждён» должен обрабатываться раньше «заказ отменён» того же заказа. Для этого — FIFO-очередь `shipping.fifo` с `MessageGroupId = orderId`.
+
+**⑦ Архив на случай ошибок.** EventBridge хранит события 30 дней: если правило антифрода вчера было сломано, вчерашние события можно проиграть заново.
+
+### 4. SQS standard vs FIFO
+
+Теперь, когда понятно, зачем очередь, разберём два её вида. Главный вопрос — **что ты готов терпеть: дубли и беспорядок или ограничение пропускной способности**.
+
+**Standard** — «пункт выдачи без очереди к окошку»: посылки выдают быстро и параллельно, иногда одну посылку выдают дважды (SQS хранит копии на нескольких серверах, и редко одна копия «оживает»), порядок — примерный. Зато пропускная способность почти бесконечна.
+
+**FIFO** — «окошко с электронной очередью по номерку группы»: внутри одной группы (`MessageGroupId`) — строго по порядку, пока первое сообщение группы не удалено, второе не выдают. Дубли при отправке отсекаются в окне 5 минут. Цена — лимит пропускной способности на группу и на очередь.
+
+Сводим (лимиты проверены 2026-12-18; перед ADR сверь с документацией AWS ⚠️):
 
 | | Standard | FIFO (`.fifo`) |
 |---|---|---|
 | Доставка | At-least-once, возможны дубли | Exactly-once *processing* в окне дедупликации 5 мин |
 | Порядок | Best-effort (нет гарантии) | Строгий внутри `MessageGroupId` |
-| Throughput | Почти неограниченный | 300 TPS на API-действие на partition (3000 msg/s с batching); high-throughput mode — до 700k msg/s в крупных регионах |
+| Throughput | Почти неограниченный | 300 TPS на API-действие на partition (3000 msg/s с batching); high-throughput mode — до 700k msg/s в крупных регионах ⚠️ |
 | Размер сообщения | До **1 MiB** (с августа 2025; больше — Extended Client через S3) | То же |
 | Retention | 4 дня по умолчанию, до 14 | То же |
 
-> FIFO «exactly-once» — это дедупликация *отправки* + блокировка группы, пока сообщение в полёте. Если consumer упал после побочного эффекта, но до `DeleteMessage`, сообщение придёт снова. Идемпотентность нужна всё равно.
+Как читать колонки: «Доставка» — сколько раз сообщение может прийти обработчику; «Порядок» — в каком порядке; «Throughput» — сколько операций в секунду выдержит; «Retention» — сколько сообщение может пролежать необработанным.
 
-### SNS vs EventBridge
+> [!important] Что на самом деле значит «exactly-once» у FIFO
+> FIFO «exactly-once» — это дедупликация *отправки* + блокировка группы, пока сообщение в полёте. Если consumer упал после побочного эффекта, но до `DeleteMessage`, сообщение придёт снова. Пример в Shop: воркер доставки создал отправление у курьерской службы и упал до `DeleteMessage` — через visibility timeout сообщение вернётся, и без идемпотентности получится второе отправление. **Идемпотентность нужна всё равно** (урок 6).
+
+Для Shop: `analytics` и `notifications` — standard (порядок не важен, дубли закрывает inbox), `shipping.fifo` — FIFO с группой по заказу. 1 500 событий в секунду в Чёрную пятницу FIFO по лимиту выдержал бы только с batching или high-throughput mode, поэтому FIFO берём **только там, где порядок действительно нужен**.
+
+### 5. SNS vs EventBridge
+
+Оба сервиса «рассылают», и это главный источник путаницы. Разница в том, **насколько умная маршрутизация нужна и нужно ли хранить события**.
+
+- **SNS** — громкоговоритель. Фильтр — по атрибутам или телу, но простой. Быстро, дёшево, огромный throughput. Ничего не хранит (кроме SNS FIFO с архивом ⚠️).
+- **EventBridge** — диспетчерская. Правила по любому полю JSON: префиксы, числовые сравнения, «поле существует», «всё, кроме». Доставка в 20+ сервисов AWS, в HTTP-адреса чужих систем и в шины других аккаунтов. Архив и replay. Принимает события от SaaS-партнёров. Цена — выше латентность и есть квоты на `PutEvents` в регионе.
 
 | | SNS | EventBridge |
 |---|---|---|
@@ -61,21 +165,38 @@ flowchart LR
 | SaaS-события | Нет | Partner event sources |
 | Когда | Быстрый fan-out внутри домена | Маршрутизация между доменами/аккаунтами, интеграции, «event backbone» |
 
-### EventBridge Pipes и Scheduler
+В истории заказа (раздел 3) мы использовали оба: EventBridge — на входе, потому что событие расходится по доменам и в аккаунт аналитики; SNS — внутри домена Orders, потому что там два своих подписчика и большой поток.
 
-- **Pipes** заменяют «Lambda-клей»: SQS → (filter) → (enrichment: Lambda / Step Functions / API destination) → target (EventBridge, Step Functions, SQS…). Батчинг и ретраи — управляемые.
-- **Scheduler** — отложенные и cron-задачи с миллионами расписаний: «отправить напоминание через 24 ч после OrderPlaced» без своей таблицы таймеров.
+### 6. EventBridge Pipes и Scheduler
+
+**Pipes заменяют «Lambda-клей».** Типичная самописная схема: Lambda опрашивает DynamoDB Stream, фильтрует, ходит в API за доп. данными и кладёт результат в шину. Её надо писать, деплоить, мониторить, обрабатывать ошибки и батчи. Pipe делает то же декларативно: SQS / Kinesis / DynamoDB Streams / MSK → (filter) → (enrichment: Lambda / Step Functions / API destination) → target (EventBridge, Step Functions, SQS…). Батчинг и ретраи — управляемые.
+
+Пример в Shop: каталог товаров второго бренда хранится в DynamoDB. Pipe читает его поток изменений, отбрасывает изменения описаний, оставляет изменения цены, обогащает категорией и публикует `ProductPriceChanged` в шину.
+
+**Scheduler — отложенные задачи без своей таблицы таймеров.** «Отправить напоминание об отзыве через 24 часа после `OrderSubmitted`» — это one-time schedule. Миллионы расписаний — штатный режим сервиса. Альтернативы: SQS delay (только до 15 минут), Step Functions `Wait` (дороже и сложнее для простой задачи), своя таблица таймеров с опросом (последний вариант — её надо писать и эксплуатировать).
 
 ## Практика
 
-Fan-out: SNS → SQS с фильтром (Terraform/CDK обычно, здесь — суть):
+Соберём AWS-ветку EventLab по шагам: рассылка с фильтром → публикация → надёжный consumer → EventBridge без потерь → FIFO.
+
+### Шаг 1. Fan-out SNS → SQS с фильтром
+
+Обычно инфраструктуру описывают в Terraform или CDK; здесь — суть. Фильтр подписки `analytics` (только заказы в EUR и USD):
 
 ```json
-// filter policy подписки analytics: только заказы в EUR и USD
 { "currency": ["EUR", "USD"] }
 ```
 
-Публикация в SNS (AWS SDK for .NET, `AWSSDK.SimpleNotificationService`):
+**Что заметить:**
+
+- Фильтр по умолчанию проверяет **атрибуты сообщения**, а не тело. Значит, издатель обязан класть `currency` в `MessageAttributes` (шаг 2). Для фильтра по телу у подписки ставят `FilterPolicyScope = MessageBody`.
+- В JSON фильтра нельзя писать комментарии (`// ...`) — это невалидный JSON, AWS его не примет. Пояснения держи в коде Terraform или в README.
+- У очереди `analytics` сразу задаётся redrive policy: `maxReceiveCount = 3` → `analytics-dlq`.
+- Для FIFO-очередей нужна **SNS FIFO-тема** (`orders.fifo`): обычная SNS-тема не умеет доставлять в FIFO-очередь. Поэтому в схеме раздела 3 `shipping.fifo` наполняется отдельно, а не из стандартной темы `orders`.
+
+### Шаг 2. Публикация в SNS
+
+AWS SDK for .NET, пакет `AWSSDK.SimpleNotificationService`:
 
 ```csharp
 var sns = new AmazonSimpleNotificationServiceClient(); // креды из профиля / IAM role
@@ -85,30 +206,52 @@ await sns.PublishAsync(new PublishRequest
     Message = JsonSerializer.Serialize(evt),
     MessageAttributes = new Dictionary<string, MessageAttributeValue>
     {
-        ["type"] = new() { DataType = "String", StringValue = "OrderPlaced.v1" },
+        ["type"] = new() { DataType = "String", StringValue = "Shop.Orders.OrderSubmitted.v1" },
         ["currency"] = new() { DataType = "String", StringValue = evt.Currency }
     }
 }, ct);
 ```
 
-SQS consumer как `BackgroundService` с long polling и явным удалением:
+**Что заметить:**
+
+- `type` — **логическое имя с версией** (`Shop.Orders.OrderSubmitted.v1`), а не имя CLR-класса: переименование класса не должно ломать подписчиков (урок 8, и то же правило было в [[DDD и модульный монолит — курс/08 — Domain events и outbox|уроке 8 курса DDD]]).
+- Кредов в коде нет: клиент берёт их из профиля разработчика локально и из IAM-роли в облаке.
+- Клиент SNS — потокобезопасный и дорогой в создании; в реальном сервисе его регистрируют в DI как singleton, а не создают на каждый вызов.
+
+### Шаг 3. Надёжный SQS consumer
+
+`BackgroundService` с long polling и явным удалением:
 
 ```csharp
 public sealed class AnalyticsSqsWorker(IAmazonSQS sqs, IServiceScopeFactory scopes,
-    ILogger<AnalyticsSqsWorker> log) : BackgroundService
+    IOptions<AnalyticsQueueOptions> options, ILogger<AnalyticsSqsWorker> log) : BackgroundService
 {
+    private readonly string _queueUrl = options.Value.QueueUrl;
+
     protected override async Task ExecuteAsync(CancellationToken ct)
     {
         while (!ct.IsCancellationRequested)
         {
-            var resp = await sqs.ReceiveMessageAsync(new ReceiveMessageRequest
+            ReceiveMessageResponse resp;
+            try
             {
-                QueueUrl = QueueUrl,
-                MaxNumberOfMessages = 10,
-                WaitTimeSeconds = 20,           // long polling
-                VisibilityTimeout = 60,
-                MessageSystemAttributeNames = ["ApproximateReceiveCount"] // ⚠️ имя свойства в SDK v4
-            }, ct);
+                resp = await sqs.ReceiveMessageAsync(new ReceiveMessageRequest
+                {
+                    QueueUrl = _queueUrl,
+                    MaxNumberOfMessages = 10,
+                    WaitTimeSeconds = 20,           // long polling
+                    VisibilityTimeout = 60,
+                    MessageSystemAttributeNames = ["ApproximateReceiveCount"] // ⚠️ имя свойства в SDK v4
+                }, ct);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { break; }
+            catch (Exception ex)
+            {
+                // сеть/троттлинг: не роняем воркер, ждём и пробуем снова
+                log.LogWarning(ex, "ReceiveMessage failed, retrying in 5 s");
+                await Task.Delay(TimeSpan.FromSeconds(5), ct);
+                continue;
+            }
 
             foreach (var m in resp.Messages ?? [])   // SDK v4: коллекции могут быть null ⚠️
             {
@@ -116,10 +259,10 @@ public sealed class AnalyticsSqsWorker(IAmazonSQS sqs, IServiceScopeFactory scop
                 {
                     await using var scope = scopes.CreateAsyncScope();
                     var handler = scope.ServiceProvider.GetRequiredService<IOrderEventHandler>();
-                    await handler.HandleAsync(Unwrap(m.Body), ct);   // идемпотентно по EventId
-                    await sqs.DeleteMessageAsync(QueueUrl, m.ReceiptHandle, ct);
+                    await handler.HandleAsync(SnsEnvelope.Unwrap(m.Body), ct);   // идемпотентно по EventId
+                    await sqs.DeleteMessageAsync(_queueUrl, m.ReceiptHandle, ct);
                 }
-                catch (Exception ex)
+                catch (Exception ex) when (ex is not OperationCanceledException)
                 {
                     // не удаляем → вернётся после visibility timeout → после maxReceiveCount в DLQ
                     log.LogWarning(ex, "Failed {Id}", m.MessageId);
@@ -130,64 +273,151 @@ public sealed class AnalyticsSqsWorker(IAmazonSQS sqs, IServiceScopeFactory scop
 }
 ```
 
-> SNS → SQS кладёт в тело SQS **конверт SNS** (`Type`, `Message`, `MessageAttributes`), если не включён `RawMessageDelivery`. `Unwrap` — про это.
-
-PutEvents в EventBridge и правило:
+SNS → SQS кладёт в тело SQS **конверт SNS** (`Type`, `Message`, `MessageAttributes`), если не включён `RawMessageDelivery`. `Unwrap` — про это:
 
 ```csharp
-await eventBridge.PutEventsAsync(new PutEventsRequest
+public static class SnsEnvelope
 {
-    Entries =
-    [
-        new PutEventsRequestEntry
-        {
-            EventBusName = "eventlab",
-            Source = "eventlab.orders",
-            DetailType = "OrderPlaced",
-            Detail = JsonSerializer.Serialize(evt),
-            TraceHeader = Activity.Current?.Id  // ⚠️ поле для X-Ray trace header
-        }
-    ]
-}, ct);
-// Проверяй resp.FailedEntryCount — PutEvents частично успешен, не бросает исключение!
+    // Если в подписке включён RawMessageDelivery — тело уже и есть событие.
+    public static string Unwrap(string body)
+    {
+        using var doc = JsonDocument.Parse(body);
+        return doc.RootElement.TryGetProperty("Type", out var type)
+               && type.GetString() == "Notification"
+               && doc.RootElement.TryGetProperty("Message", out var message)
+            ? message.GetString()!
+            : body;
+    }
+}
 ```
+
+**Что заметить:**
+
+- **Удаление — только после успешной обработки.** В этом весь смысл at-least-once: если воркер упал на середине, сообщение вернётся. Обратная сторона — повтор возможен, поэтому обработчик идемпотентен (урок 6).
+- **Ошибка `ReceiveMessage` не убивает воркер.** В исходном варианте сетевой сбой выбрасывал исключение из `ExecuteAsync`, а в .NET 8+ необработанное исключение в `BackgroundService` по умолчанию **останавливает весь хост**. Теперь — лог, пауза, следующая попытка.
+- **`VisibilityTimeout = 60`** — должен быть заметно больше времени обработки пачки из 10 сообщений. Если обработка дольше — сообщение «оживёт» и попадёт второму инстансу (см. Грабли).
+- **Scope на каждое сообщение** — у обработчика может быть scoped `DbContext`; один контекст на всю жизнь воркера накапливал бы отслеживаемые сущности.
+- **`ApproximateReceiveCount`** пригодится в уроке 11: по нему видно, какая это попытка, и можно, например, писать в лог предупреждение на последней перед DLQ.
+- `QueueUrl` берётся из настроек (`IOptions`), а не зашит в код.
+
+### Шаг 4. EventBridge: публикация без тихих потерь
+
+```csharp
+var entry = new PutEventsRequestEntry
+{
+    EventBusName = "eventlab",
+    Source = "shop.orders",
+    DetailType = "OrderSubmitted",
+    // traceparent кладём внутрь события: TraceHeader ждёт формат X-Ray, а не W3C ⚠️
+    Detail = JsonSerializer.Serialize(new { traceparent = Activity.Current?.Id, data = evt }),
+};
+
+var request = new PutEventsRequest { Entries = [entry] };
+var resp = await eventBridge.PutEventsAsync(request, ct);
+
+// PutEvents частично успешен и НЕ бросает исключение!
+if (resp.FailedEntryCount > 0)
+{
+    var failed = resp.Entries
+        .Select((result, i) => (result, original: request.Entries[i]))
+        .Where(x => !string.IsNullOrEmpty(x.result.ErrorCode))
+        .Select(x => x.original)
+        .ToList();
+    // повторить только упавшие (с backoff); после N попыток — оставить в outbox неотправленными
+    var firstError = resp.Entries.First(e => !string.IsNullOrEmpty(e.ErrorCode)).ErrorCode;
+    throw new EventPublishException($"{failed.Count} entries failed, first error: {firstError}");
+}
+```
+
+Правило «дорогие заказы — на антифрод»:
 
 ```json
 {
-  "source": ["eventlab.orders"],
-  "detail-type": ["OrderPlaced"],
-  "detail": { "total": [{ "numeric": [">", 1000] }] }
+  "source": ["shop.orders"],
+  "detail-type": ["OrderSubmitted"],
+  "detail": { "data": { "total": [{ "numeric": [">", 1000] }] } }
 }
 ```
+
+**Что заметить:**
+
+- **Главная ловушка EventBridge** — `PutEvents` возвращает 200, даже если часть событий не принята (например, из-за троттлинга). Результат по каждому событию лежит в `resp.Entries` **в том же порядке**, что и запрос. Не проверил `FailedEntryCount` — потерял события молча.
+- Правильная реакция в связке с outbox (урок 6): бросить исключение, чтобы relay **не пометил** запись как опубликованную. Тогда она уйдёт повторно — дубль возможен, потеря нет.
+- **`TraceHeader`** предназначен для заголовка AWS X-Ray (формат `Root=1-...`), а `Activity.Current?.Id` — это W3C traceparent. Подставлять одно в другое нельзя. Надёжнее положить traceparent внутрь события, как здесь; сквозная трассировка — тема урока 13.
+- Шаблон правила повторяет структуру события: раз мы обернули данные в `data`, путь к сумме — `detail.data.total`.
 
 > [!tip] Высокоуровневый вариант
 > **AWS Message Processing Framework for .NET** (`AWS.Messaging`) даёт publisher/handler-абстракцию над SQS/SNS/EventBridge в стиле MassTransit-lite — проверь статус и версию ⚠️. MassTransit тоже поддерживает транспорт Amazon SQS (урок 10). Локально — LocalStack.
 
+### Шаг 5. FIFO-очередь для доставки
+
+```csharp
+await sqs.SendMessageAsync(new SendMessageRequest
+{
+    QueueUrl = shippingFifoUrl,                     // имя обязательно оканчивается на .fifo
+    MessageBody = JsonSerializer.Serialize(evt),
+    MessageGroupId = evt.OrderId.ToString(),        // порядок — внутри заказа
+    MessageDeduplicationId = evt.EventId.ToString() // повторная отправка того же события отсеется
+}, ct);
+```
+
+**Что заметить:**
+
+- Группа — **заказ**, а не «вся доставка». События разных заказов идут параллельно; событий одного заказа — по порядку.
+- `MessageDeduplicationId = EventId` — стабильный ID события, созданный вместе с ним и сохранённый в outbox. Если relay отправит событие повторно в течение 5 минут, SQS его отбросит. Повторная **доставка** после падения consumer'а всё равно возможна.
+- Пока сообщение группы «в полёте», следующее сообщение этой группы не выдаётся. Медленная обработка одного заказа тормозит только этот заказ — но если ключ выбран неправильно, тормозит всё (урок 7, head-of-line blocking).
+
+### Шаг 6. Сравнение с Azure-вариантом
+
+| Задача в Shop | Azure (урок 4) | AWS (этот урок) |
+|---|---|---|
+| Рассылка события подписчикам | Topic `orders` + subscriptions | SNS `orders` → SQS-очереди (или EventBridge rules) |
+| Фильтр «дорогие заказы» | SQL filter на подписке `fraud-check` | Event pattern в EventBridge rule |
+| Порядок по заказу | Sessions, `SessionId = orderId` | FIFO, `MessageGroupId = orderId` |
+| Защита от повторной отправки | Duplicate detection по `MessageId` | `MessageDeduplicationId` (5 мин) |
+| Битые сообщения | Встроенная DLQ, `MaxDeliveryCount` | Отдельная очередь-DLQ + redrive policy |
+| Блокировка на время обработки | Peek-lock, `LockDuration` | Visibility timeout |
+| Архив и replay | Нет (только DLQ) | EventBridge archive & replay |
+
+**Что заметить:** механизмы называются по-разному, но задачи одинаковы. Это главный навык архитектора при переезде между облаками: думать задачами («нужен порядок по ключу»), а не названиями фич.
+
 ## Грабли
 
 > [!warning] Visibility timeout меньше времени обработки
-> Сообщение становится видимым и обрабатывается параллельно вторым инстансом. Timeout ≥ 6× среднего времени обработки или продление (`ChangeMessageVisibility`).
+> **Симптом:** одно и то же сообщение обрабатывается двумя инстансами одновременно, в аналитике двойная выручка. **Почему:** обработка заняла дольше тайм-аута, сообщение стало видимым, его забрал второй воркер. **Что делать:** timeout ≥ 6× среднего времени обработки или продление (`ChangeMessageVisibility`) для долгих задач; идемпотентный обработчик как страховка.
 
 > [!warning] PutEvents «успешен», а событий нет
-> `PutEvents` возвращает 200 при частичных ошибках. Проверять `FailedEntryCount` и ретраить failed entries.
+> **Симптом:** антифрод не видит часть дорогих заказов, ошибок в логах нет. **Почему:** `PutEvents` возвращает 200 при частичных ошибках. **Что делать:** проверять `FailedEntryCount` и ретраить failed entries; в связке с outbox — не помечать запись опубликованной, пока все entries не приняты.
 
 > [!warning] FIFO-группа = вся система
-> Один `MessageGroupId` на всё — строгий порядок и throughput одного потока. Группа — по сущности.
+> **Симптом:** очередь `shipping.fifo` еле ползёт, хотя воркеров десять. **Почему:** один `MessageGroupId` на всё — строгий порядок и throughput одного потока. **Что делать:** группа — по сущности (`orderId`), а не константа.
 
 > [!warning] Lambda + SQS без partial batch response
-> Одна ошибка в батче из 10 → все 10 вернутся. Включить `ReportBatchItemFailures` и возвращать только упавшие id.
+> **Симптом:** одно битое сообщение заставляет заново обрабатывать девять нормальных, дубли и лишние расходы. **Почему:** одна ошибка в батче из 10 → все 10 вернутся. **Что делать:** включить `ReportBatchItemFailures` и возвращать только упавшие id.
+
+> [!warning] SNS без очереди перед сервисом
+> **Симптом:** после деплоя аналитики пропала часть событий. **Почему:** SNS не хранит сообщения; HTTP/Lambda-подписчик был недоступен, ретраи SNS кончились. **Что делать:** между SNS и своим сервисом — всегда SQS-очередь с DLQ.
+
+> [!warning] Конверт SNS вместо события
+> **Симптом:** десериализация падает: «нет поля `orderId`», хотя издатель его кладёт. **Почему:** в SQS пришла обёртка SNS (`Type`, `Message`, ...), а не событие. **Что делать:** включить `RawMessageDelivery` или разворачивать конверт (`SnsEnvelope.Unwrap`).
 
 ## 💡 Архитектор-угол
 
-AWS-подход — **композиция управляемых примитивов**, а не один брокер. На ревью архитектуры в AWS спрашивай: (1) где *хранится* событие и сколько — SQS (14 дней), EventBridge archive, Kinesis/MSK; (2) кто владеет шиной — один «enterprise bus» или шина на домен с cross-account правилами; (3) как события попадают из БД — outbox + relay, или DynamoDB Streams → Pipes. Хорошее правило по умолчанию: **внутри домена — SNS+SQS, между доменами — EventBridge, потоки/аналитика — Kinesis или MSK**.
+AWS-подход — **композиция управляемых примитивов**, а не один брокер. На ревью архитектуры в AWS спрашивай:
+
+1. **Где хранится событие и сколько** — SQS (до 14 дней), EventBridge archive, Kinesis/MSK. Если ответ «нигде, оно идёт через SNS прямо в Lambda» — это риск потери.
+2. **Кто владеет шиной** — один «enterprise bus» на всю компанию или шина на домен с cross-account правилами. Общая шина быстро превращается в свалку правил без владельца.
+3. **Как события попадают из БД** — outbox + relay или DynamoDB Streams → Pipes. «Пишем в БД, потом `PutEvents`» без outbox — dual write (урок 6).
+
+Хорошее правило по умолчанию: **внутри домена — SNS+SQS, между доменами — EventBridge, потоки/аналитика — Kinesis или MSK**. И помни, что гарантии системы — это сумма гарантий кубиков: at-least-once у SQS, «молчаливые» частичные отказы у EventBridge, отсутствие хранения у SNS. Это стоит записать в ADR (урок 14) явно, а не держать в голове.
 
 ## Самопроверка
 
 > [!question]- Чем FIFO-дедупликация SQS отличается от идемпотентного consumer'а?
-> Дедупликация отбрасывает повторную *отправку* с тем же `MessageDeduplicationId` в течение 5 минут. Повторная *доставка* после падения consumer'а до `DeleteMessage` всё равно возможна.
+> Дедупликация отбрасывает повторную *отправку* с тем же `MessageDeduplicationId` в течение 5 минут. Повторная *доставка* после падения consumer'а до `DeleteMessage` всё равно возможна — от неё защищает только идемпотентный обработчик.
 
 > [!question]- Когда EventBridge, а когда SNS?
-> SNS — быстрый fan-out с простыми фильтрами внутри домена. EventBridge — богатые правила по содержимому, межаккаунтная маршрутизация, SaaS-источники, archive & replay.
+> SNS — быстрый fan-out с простыми фильтрами внутри домена. EventBridge — богатые правила по содержимому, межаккаунтная маршрутизация, SaaS-источники, archive & replay. В Shop: событие заказа входит в EventBridge (расходится по доменам и в аккаунт аналитики), а внутри домена Orders рассылается через SNS.
 
 > [!question]- Почему SNS без SQS — плохая идея для сервисов?
 > SNS не хранит сообщения: если HTTP/Lambda-подписчик недоступен, доставка ограничена политикой ретраев. SQS даёт буфер, DLQ и управление скоростью потребления.
@@ -198,10 +428,129 @@ AWS-подход — **композиция управляемых примит�
 > [!question]- Как отложить событие на 24 часа?
 > EventBridge Scheduler (one-time schedule), или SQS delay (только до 15 минут), или Step Functions Wait. Своя таблица таймеров — последний вариант.
 
+> [!question]- Воркер аналитики иногда обрабатывает одно событие дважды, хотя дублей при отправке нет. Почему и что делать?
+> Скорее всего, обработка пачки длится дольше visibility timeout, и сообщение «оживает» для второго инстанса; или воркер падал после обработки, но до `DeleteMessage`. Увеличить timeout или продлевать его (`ChangeMessageVisibility`) и сделать обработчик идемпотентным (inbox, урок 6).
+
+> [!question]- Почему проверка `FailedEntryCount` обязательна и как она связана с outbox?
+> `PutEvents` не бросает исключение при частичном отказе, события теряются молча. Если есть упавшие entries, relay должен не помечать запись outbox опубликованной — тогда она уйдёт повторно (возможен дубль, но не потеря).
+
+> [!question]- Чем FIFO-группа похожа на session в Service Bus, и что будет, если сделать одну группу на всё?
+> И то и другое — единица порядка: сообщения с одним ключом обрабатываются строго по очереди одним получателем. Одна группа на всё превращает систему в один поток: порядок глобальный, но параллелизма нет, и любое медленное сообщение тормозит всех.
+
 ## Задание
 
-- [ ] «AWS-ветка» EventLab на LocalStack: шина `eventlab`, правило → SQS `fraud-check`, SNS `orders` → SQS `analytics` (+ DLQ `maxReceiveCount=3`).
-- [ ] Реализовать `AnalyticsSqsWorker` с long polling; намеренно уронить обработку — увидеть сообщение в DLQ и сделать redrive.
-- [ ] Сделать FIFO-очередь `shipping.fifo` с `MessageGroupId = orderId` и проверить порядок.
-- [ ] Обработать частичный отказ `PutEvents`.
-- [ ] Нарисовать (mermaid) AWS-вариант EventLab и сравнить с Azure-вариантом из урока 4.
+> [!info] Перед началом
+> Задания делаются в «AWS-ветке» EventLab на **LocalStack** (или в бесплатном уровне AWS). Нужны: LocalStack в `compose.yaml`, AWS CLI или `awslocal`, пакеты `AWSSDK.SQS`, `AWSSDK.SimpleNotificationService`, `AWSSDK.EventBridge`. Заметки по заданиям — в `lab/05-aws.md`.
+
+- [ ] **1.** «AWS-ветка» EventLab на LocalStack: шина `eventlab`, правило → SQS `fraud-check`, SNS `orders` → SQS `analytics` (+ DLQ `maxReceiveCount=3`).
+
+> [!info] Как делать задание 1
+> **Зачем.** Собрать своими руками схему из раздела 3 и почувствовать, что в AWS «брокер» — это несколько сервисов, которые надо правильно соединить.
+>
+> **Как это выглядит на реальных проектах.** Инфраструктура описывается кодом (Terraform, CDK, CloudFormation) и лежит в репозитории рядом с сервисами; руками в консоли ничего не создают. Для локальной разработки тот же код применяют к LocalStack.
+>
+> **Как делать.**
+> 1. Подними LocalStack, проверь `awslocal sqs list-queues`.
+> 2. Создай очереди `analytics`, `analytics-dlq`, `fraud-check`, `notifications`; у `analytics` задай redrive policy с `maxReceiveCount = 3`.
+> 3. Создай SNS-тему `orders`, подпиши `analytics` (с фильтром по `currency`) и `notifications`. Не забудь политику очереди, разрешающую SNS писать в неё.
+> 4. Создай шину `eventlab`, правило «`detail.data.total > 1000` → `fraud-check`» и правило «`source = shop.orders` → SNS `orders`».
+> 5. Опубликуй три события: 500 EUR, 1 500 USD, 700 GBP. Проверь, куда что попало.
+>
+> **Начало скрипта** (`infra/localstack/init.sh`):
+>
+> ```bash
+> awslocal sqs create-queue --queue-name analytics-dlq
+> awslocal sqs create-queue --queue-name analytics \
+>   --attributes '{"RedrivePolicy":"{\"deadLetterTargetArn\":\"arn:aws:sqs:us-east-1:000000000000:analytics-dlq\",\"maxReceiveCount\":\"3\"}"}'
+> awslocal sns create-topic --name orders
+> # ... подписки, шина, правила — допиши сам
+> ```
+>
+> **Готово, когда:** событие на 1 500 USD видно в `fraud-check` и `analytics`; на 500 EUR — только в `analytics` и `notifications`; на 700 GBP — только в `notifications`; скрипт пересоздаёт всё с нуля одной командой.
+>
+> **Время:** 45–60 мин.
+
+- [ ] **2.** Реализовать `AnalyticsSqsWorker` с long polling; намеренно уронить обработку — увидеть сообщение в DLQ и сделать redrive.
+
+> [!info] Как делать задание 2
+> **Зачем.** Увидеть механику at-least-once вживую: сообщение не удаляется, возвращается, после трёх попыток уезжает в DLQ — и его можно вернуть обратно после исправления.
+>
+> **Как это выглядит на реальных проектах.** Воркер — `BackgroundService` в отдельном процессе (или Lambda). На DLQ стоит алерт «сообщений > 0»; дежурный разбирает причину и делает redrive. Подробно — урок 11.
+>
+> **Как делать.**
+> 1. Возьми код из шага 3 Практики, включая `SnsEnvelope.Unwrap`.
+> 2. Добавь в обработчик «поломку по заказу»: если `currency == "XXX"` — бросать исключение.
+> 3. Опубликуй событие с `XXX`. В логе увидь три попытки (`ApproximateReceiveCount` 1, 2, 3) с паузой ≈ visibility timeout.
+> 4. Убедись, что сообщение в `analytics-dlq`, а остальные события обработаны.
+> 5. «Почини» обработчик и сделай redrive (`awslocal sqs start-message-move-task` ⚠️ или вручную: прочитать из DLQ и отправить в `analytics`).
+>
+> **Готово, когда:** в `lab/05-aws.md` записаны время каждой попытки и момент попадания в DLQ; после redrive событие обработано ровно один раз (проверь по данным аналитики); остановка сети LocalStack на 30 с не роняет воркер.
+>
+> **Время:** 45 мин.
+
+- [ ] **3.** Сделать FIFO-очередь `shipping.fifo` с `MessageGroupId = orderId` и проверить порядок.
+
+> [!info] Как делать задание 3
+> **Зачем.** Понять, что FIFO даёт порядок **внутри группы**, а не глобально, и чем платишь за этот порядок. Это подготовка к уроку 7.
+>
+> **Как это выглядит на реальных проектах.** FIFO берут точечно — для потоков, где порядок по сущности влияет на бизнес (статусы доставки, движения по счёту). Остальное — standard.
+>
+> **Как делать.**
+> 1. Создай `shipping.fifo` (атрибут `FifoQueue = true`).
+> 2. Для трёх заказов отправь по 5 событий (`Submitted`, `Confirmed`, `Packed`, `Shipped`, `Delivered`) вперемешку, с `MessageGroupId = orderId`, `MessageDeduplicationId = EventId`.
+> 3. Запусти два воркера. Логируй `orderId`, тип события и номер воркера.
+> 4. Отправь одно событие дважды с тем же `MessageDeduplicationId` — проверь, что второе отброшено.
+> 5. Повтори с одной группой на всё (`MessageGroupId = "all"`) и сравни время.
+>
+> **Готово, когда:** для каждого заказа события в логе идут строго по порядку; события разных заказов обрабатываются параллельно; дубль отброшен; в заметках — сравнение времени «группа по заказу» vs «одна группа».
+>
+> **Время:** 30–45 мин.
+
+- [ ] **4.** Обработать частичный отказ `PutEvents`.
+
+> [!info] Как делать задание 4
+> **Зачем.** Это самая частая «тихая» потеря событий в AWS. Один раз увидеть её — и больше никогда не забывать проверку.
+>
+> **Как это выглядит на реальных проектах.** Публикация в EventBridge спрятана в relay outbox'а (урок 6) или в библиотеке; ревьюер проверяет, что результат `PutEvents` разбирается по каждому entry и упавшие повторяются.
+>
+> **Как делать.**
+> 1. Отправь пачку из 10 entries, где одно невалидно (например, `Detail` — не JSON или пустой `DetailType`).
+> 2. Убедись, что вызов вернул успех, а `FailedEntryCount = 1`.
+> 3. Реализуй повтор только упавших entries с backoff (до 3 раз) и исключение после этого — как в шаге 4 Практики.
+> 4. Подключи публикацию к outbox relay: при исключении запись не помечается опубликованной.
+>
+> **Готово, когда:** невалидное событие не «пропадает молча» — оно остаётся в outbox и видно в логе с `ErrorCode`; валидные 9 доставлены; тест (unit с подменой клиента EventBridge) проверяет разбор частичного отказа.
+>
+> **Время:** 30–45 мин.
+
+- [ ] **5.** Нарисовать (mermaid) AWS-вариант EventLab и сравнить с Azure-вариантом из урока 4.
+
+> [!info] Как делать задание 5
+> **Зачем.** Научиться думать задачами, а не названиями сервисов: «порядок по ключу», «буфер на подписчика», «архив» — и находить их в любом облаке. Эта таблица станет входом для ADR о выборе брокера в уроке 14.
+>
+> **Как это выглядит на реальных проектах.** Перед миграцией или запуском в новом облаке архитектор делает таблицу соответствия механизмов и отдельно — список **того, чего нет** (например, у SNS нет хранения, у Service Bus нет replay), с решением, чем это закрыть.
+>
+> **Как делать.**
+> 1. Нарисуй схему AWS-ветки в mermaid (за основу — раздел 3).
+> 2. Дополни таблицу из шага 6 Практики строками: стоимость при 1 500 событий/с ⚠️ (порядок величин), локальная разработка, мониторинг.
+> 3. Отдельно выпиши «дыры» каждого варианта и чем их закрываешь.
+>
+> **Шаблон** `lab/05-aws.md`:
+>
+> ```markdown
+> ## Схема AWS-ветки
+> (mermaid)
+>
+> ## Соответствие механизмов
+> | Задача | Azure | AWS | Комментарий |
+> |---|---|---|---|
+> | Порядок по заказу | Sessions | FIFO MessageGroupId | ... |
+>
+> ## Чего нет и чем закрываем
+> - SNS не хранит сообщения → всегда SQS перед сервисом
+> - ...
+> ```
+>
+> **Готово, когда:** схема отражает все потоки из задания 1 и FIFO из задания 3; в таблице не меньше 8 строк; для каждой «дыры» указано решение.
+>
+> **Время:** 30 мин.
