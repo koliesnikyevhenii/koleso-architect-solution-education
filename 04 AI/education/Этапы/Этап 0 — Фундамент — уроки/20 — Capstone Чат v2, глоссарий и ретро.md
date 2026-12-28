@@ -253,7 +253,7 @@ public sealed class ChatSession(IChatClient chat, FaqSearch faq, IList<AITool> t
 
 ## Запуск
 ```bash
-dotnet user-secrets set "Llm:Anthropic:ApiKey" "<ключ>" --project src/AiFoundations
+dotnet user-secrets set "Anthropic:ApiKey" "<ключ>" --project src/AiFoundations
 dotnet run --project src/AiFoundations
 ```
 

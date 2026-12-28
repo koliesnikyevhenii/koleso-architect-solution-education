@@ -175,8 +175,8 @@ sequenceDiagram
 Ключи по-прежнему в User Secrets (стартовый сетап этапа):
 
 ```bash
-dotnet user-secrets set "Llm:Anthropic:ApiKey" "<ключ>"
-dotnet user-secrets set "Llm:OpenAI:ApiKey" "<ключ>"
+dotnet user-secrets set "Anthropic:ApiKey" "<ключ>"
+dotnet user-secrets set "OpenAI:ApiKey" "<ключ>"
 ```
 
 > [!example] Что заметить
@@ -201,11 +201,11 @@ public static class ChatClientFactory
         {
             // ⚠️ сверь точные имена типов с README официального NuGet Anthropic
             "Anthropic" => new Anthropic.AnthropicClient(
-                    new() { ApiKey = config["Llm:Anthropic:ApiKey"] })
+                    new() { ApiKey = config["Anthropic:ApiKey"] })
                 .AsIChatClient(opts.Model),
 
             // ⚠️ пакет Microsoft.Extensions.AI.OpenAI
-            "OpenAI" => new OpenAI.OpenAIClient(config["Llm:OpenAI:ApiKey"])
+            "OpenAI" => new OpenAI.OpenAIClient(config["OpenAI:ApiKey"])
                 .GetChatClient(opts.Model)
                 .AsIChatClient(),
 
@@ -253,14 +253,14 @@ public static class ChatClientFactory
 ```csharp
 // ⚠️ пакет Azure.AI.OpenAI; Model здесь — имя deployment в Azure
 "AzureOpenAI" => new Azure.AI.OpenAI.AzureOpenAIClient(
-        new Uri(config["Llm:Azure:Endpoint"]!),
-        new System.ClientModel.ApiKeyCredential(config["Llm:Azure:ApiKey"]!))
+        new Uri(config["Azure:Endpoint"]!),
+        new System.ClientModel.ApiKeyCredential(config["Azure:ApiKey"]!))
     .GetChatClient(opts.Model)
     .AsIChatClient(),
 
 // ⚠️ пакет AWSSDK.Extensions.Bedrock.MEAI; креды — из стандартной цепочки AWS (профиль/роль)
 "Bedrock" => new Amazon.BedrockRuntime.AmazonBedrockRuntimeClient(
-        Amazon.RegionEndpoint.GetBySystemName(config["Llm:Bedrock:Region"]))
+        Amazon.RegionEndpoint.GetBySystemName(config["Bedrock:Region"]))
     .AsIChatClient(opts.Model),
 ```
 
@@ -398,7 +398,7 @@ if (u?.AdditionalCounts is { } extra)
 > **Как это выглядит на реальных проектах:** одна точка сборки клиента (composition root), провайдер и модель — в настройках окружения, ключи — в секретах.
 > **Как делать:**
 > 1. Добавь секцию `Llm` в `appsettings.json` (шаг 1).
-> 2. Перенеси ключи в User Secrets под имена `Llm:<Provider>:ApiKey`.
+> 2. Перенеси ключи в User Secrets под имена `<Provider>:ApiKey` (например, `Anthropic:ApiKey`, `OpenAI:ApiKey`).
 > 3. Напиши `ChatClientFactory` (шаг 2) и замени в `Program.cs` прямое создание клиента на вызов фабрики.
 > 4. Проверь `grep -r "using Anthropic" src/` — совпадение должно быть только в фабрике.
 >
